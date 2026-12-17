@@ -156,6 +156,7 @@ pub(crate) fn decode(
         module_count,
         next: module_count,
         local: Vec::new(),
+        local_pointees: Vec::new(),
         insts: Vec::new(),
         blocks: Vec::new(),
         declared: None,
@@ -172,10 +173,25 @@ pub(crate) fn decode(
         ret,
         func,
     };
+    let fn_bc_params: Option<&[u32]> = cx.values.iter().find_map(|mv| {
+        let cid = mv.id?;
+        match cx.consts.get(cid).map(|c| &c.value) {
+            Some(Const::FuncAddr(fid)) if *fid == func => {
+                mv.object_bc_type.and_then(|ft| cx.bc_types.params(u64::from(ft)))
+            }
+            _ => None,
+        }
+    });
     m.reserve(&mut d.local, params.len())?;
+    m.reserve(&mut d.local_pointees, params.len())?;
     for (i, &ty) in params.iter().enumerate() {
         let a = crate::ir::ArgIdx::new(u32::try_from(i).map_err(|_| s.err(BitcodeError::BadType))?);
         d.local.push((Value::Arg(a), ty));
+        let pt = fn_bc_params
+            .and_then(|ps| ps.get(i).copied())
+            .and_then(|p_bc| cx.bc_types.pointee(u64::from(p_bc)))
+            .and_then(|pt_bc| cx.bc_types.ty(u64::from(pt_bc)));
+        d.local_pointees.push(pt);
     }
     d.next = d
         .next
@@ -200,6 +216,8 @@ struct FnDecoder {
     next: u32,
     /// Function-local values (arguments, constants, instruction results) from `module_count`.
     local: Vec<(Value, TypeId)>,
+    /// Optional bitcode pointee types parallel to `local` for legacy typed-pointer instructions.
+    local_pointees: Vec<Option<TypeId>>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     declared: Option<u32>,
@@ -313,12 +331,18 @@ impl FnDecoder {
         };
         let decoded = constants::decode(s, &mut ccx, u64::from(self.next), &prior, m)?;
         m.reserve(&mut self.local, decoded.len())?;
+        m.reserve(&mut self.local_pointees, decoded.len())?;
         for c in decoded {
             let ty = cx
                 .consts
                 .ty(c.id)
                 .ok_or_else(|| s.err(BitcodeError::BadValueRef))?;
             self.local.push((Value::Const(c.id), ty));
+            let pt = cx
+                .bc_types
+                .pointee(u64::from(c.bc_type))
+                .and_then(|p| cx.bc_types.ty(u64::from(p)));
+            self.local_pointees.push(pt);
             self.next = self
                 .next
                 .checked_add(1)
@@ -639,15 +663,48 @@ impl FnDecoder {
         r: &mut Ops<'_>,
         m: &mut Meter,
     ) -> Result<(Value, TypeId), Error> {
+        let (v, ty, _) = self.pair_with_id(s, cx, r, m)?;
+        Ok((v, ty))
+    }
+
+    fn pair_with_id(
+        &mut self,
+        s: &Stream<'_>,
+        cx: &FnCx<'_>,
+        r: &mut Ops<'_>,
+        m: &mut Meter,
+    ) -> Result<(Value, TypeId, u32), Error> {
         let rel = r.next32(s)?;
         let id = self.next.wrapping_sub(rel);
         if id < self.next {
-            return self
+            let (v, ty) = self
                 .get(cx.values, cx.consts, id)
-                .ok_or_else(|| s.err(BitcodeError::BadValueRef));
+                .ok_or_else(|| s.err(BitcodeError::BadValueRef))?;
+            return Ok((v, ty, id));
         }
         let ty = bc_ty(s, cx, r.next(s)?)?;
-        Ok((self.forward(id, ty, m)?, ty))
+        Ok((self.forward(id, ty, m)?, ty, id))
+    }
+
+    fn pointee_of_id(&self, cx: &FnCx<'_>, id: u32) -> Option<TypeId> {
+        if let Some(local_idx) = id.checked_sub(self.module_count) {
+            return self
+                .local_pointees
+                .get(local_idx as usize)
+                .copied()
+                .flatten();
+        }
+        let mv = cx.values.get(id as usize)?;
+        let pt_bc = mv
+            .object_bc_type
+            .or_else(|| mv.bc_type.and_then(|t| cx.bc_types.pointee(u64::from(t))))?;
+        cx.bc_types.ty(u64::from(pt_bc))
+    }
+
+    fn set_last_pointee(&mut self, pt: Option<TypeId>) {
+        if let Some(slot) = self.local_pointees.last_mut() {
+            *slot = pt;
+        }
     }
 
     /// A defined value by absolute id (switch cases, alloca sizes).
@@ -691,6 +748,8 @@ impl FnDecoder {
         if !matches!(cx.types.get(ty), Some(Type::Void)) {
             grow(m, &mut self.local)?;
             self.local.push((Value::Inst(id), ty));
+            grow(m, &mut self.local_pointees)?;
+            self.local_pointees.push(None);
             self.next = self
                 .next
                 .checked_add(1)
@@ -809,7 +868,12 @@ impl FnDecoder {
             }
             FUNC_CAST => {
                 let (v, _) = self.pair(s, cx, &mut r, m)?;
-                let to = bc_ty(s, cx, r.next(s)?)?;
+                let to_raw = r.next(s)?;
+                let to = bc_ty(s, cx, to_raw)?;
+                let to_pt = cx
+                    .bc_types
+                    .pointee(to_raw)
+                    .and_then(|p| cx.bc_types.ty(u64::from(p)));
                 let op = match r.next(s)? {
                     0 => CastOp::Trunc,
                     1 => CastOp::ZExt,
@@ -848,7 +912,9 @@ impl FnDecoder {
                     }
                 }
                 r.end(s)?;
-                self.push(s, cx, code, to, InstKind::Cast { op, v }, m)
+                self.push(s, cx, code, to, InstKind::Cast { op, v }, m)?;
+                self.set_last_pointee(to_pt);
+                Ok(())
             }
             FUNC_UNOP => {
                 let (v, ty) = self.pair(s, cx, &mut r, m)?;
@@ -941,8 +1007,19 @@ impl FnDecoder {
                 };
                 self.push(s, cx, code, res, kind, m)
             }
+            FUNC_SELECT => {
+                let (t, ty, t_id) = self.pair_with_id(s, cx, &mut r, m)?;
+                let f = self.typed(s, cx, &mut r, ty, m)?;
+                let i1_ty = self.intern(cx, Type::Int(1), m)?;
+                let c = self.typed(s, cx, &mut r, i1_ty, m)?;
+                r.end(s)?;
+                let pt = self.pointee_of_id(cx, t_id);
+                self.push(s, cx, code, ty, InstKind::Select { c, t, f, fmf: FastMath::NONE }, m)?;
+                self.set_last_pointee(pt);
+                Ok(())
+            }
             FUNC_VSELECT => {
-                let (t, ty) = self.pair(s, cx, &mut r, m)?;
+                let (t, ty, t_id) = self.pair_with_id(s, cx, &mut r, m)?;
                 let f = self.typed(s, cx, &mut r, ty, m)?;
                 let (c, _) = self.pair(s, cx, &mut r, m)?;
                 let fmf = match r.opt() {
@@ -950,7 +1027,10 @@ impl FnDecoder {
                     None => FastMath::NONE,
                 };
                 r.end(s)?;
-                self.push(s, cx, code, ty, InstKind::Select { c, t, f, fmf }, m)
+                let pt = self.pointee_of_id(cx, t_id);
+                self.push(s, cx, code, ty, InstKind::Select { c, t, f, fmf }, m)?;
+                self.set_last_pointee(pt);
+                Ok(())
             }
             FUNC_EXTRACTVAL => {
                 let (agg, at) = self.pair(s, cx, &mut r, m)?;
@@ -1056,9 +1136,7 @@ impl FnDecoder {
                 let opty = bc_ty(s, cx, r.next(s)?)?;
                 let count = self.absolute(s, cx, r.next(s)?, opty)?;
                 let rec = r.next(s)?;
-                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0
-                    || rec & ALLOCA_EXPLICIT_TYPE == 0
-                {
+                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0 {
                     return Err(s.unsupported(Feature::Instruction { code }));
                 }
                 let upper = rec >> ALLOCA_ALIGN_UPPER_SHIFT;
@@ -1066,26 +1144,36 @@ impl FnDecoder {
                     return Err(bad());
                 }
                 let align = align((rec & ALLOCA_ALIGN_LOWER) | (upper << 5)).ok_or_else(bad)?;
-                let ty = bc_ty(s, cx, ty_raw)?;
+                let ty = if rec & ALLOCA_EXPLICIT_TYPE != 0 {
+                    bc_ty(s, cx, ty_raw)?
+                } else {
+                    cx.bc_types
+                        .pointee(ty_raw)
+                        .and_then(|p| cx.bc_types.ty(u64::from(p)))
+                        .ok_or_else(|| s.unsupported(Feature::Instruction { code }))?
+                };
                 let raw_space = match r.opt() {
                     Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
                     None => cx.alloca_space,
                 };
                 let space = AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?;
                 let ptr = self.intern(cx, Type::Ptr { space }, m)?;
-                self.push(s, cx, code, ptr, InstKind::Alloca { ty, count, align }, m)
+                self.push(s, cx, code, ptr, InstKind::Alloca { ty, count, align }, m)?;
+                self.set_last_pointee(Some(ty));
+                Ok(())
             }
             FUNC_LOAD | FUNC_LOADATOMIC => {
-                let (ptr, _) = self.pair(s, cx, &mut r, m)?;
+                let (ptr, _, ptr_id) = self.pair_with_id(s, cx, &mut r, m)?;
                 let fixed = if code == FUNC_LOAD { 2 } else { 4 };
-                if r.left() == fixed {
-                    // The typed-pointer spelling without an explicit type.
-                    return Err(s.unsupported(Feature::Instruction { code }));
-                }
-                if r.left() != fixed + 1 {
+                let ty = if r.left() == fixed {
+                    // Legacy typed-pointer spelling without an explicit result type.
+                    self.pointee_of_id(cx, ptr_id)
+                        .ok_or_else(|| s.unsupported(Feature::Instruction { code }))?
+                } else if r.left() == fixed + 1 {
+                    bc_ty(s, cx, r.next(s)?)?
+                } else {
                     return Err(bad());
-                }
-                let ty = bc_ty(s, cx, r.next(s)?)?;
+                };
                 let align = align(r.next(s)?).ok_or_else(bad)?;
                 let volatile = flag(s, code, r.next(s)?)?;
                 let atomic = if code == FUNC_LOADATOMIC {
@@ -1102,10 +1190,10 @@ impl FnDecoder {
                 };
                 self.push(s, cx, code, ty, kind, m)
             }
-            FUNC_STORE | FUNC_STOREATOMIC => {
+            FUNC_STORE | FUNC_STORE_OLD | FUNC_STOREATOMIC => {
                 let (ptr, _) = self.pair(s, cx, &mut r, m)?;
                 let (val, _) = self.pair(s, cx, &mut r, m)?;
-                let fixed = if code == FUNC_STORE { 2 } else { 4 };
+                let fixed = if code == FUNC_STOREATOMIC { 4 } else { 2 };
                 if r.left() != fixed {
                     return Err(bad());
                 }
@@ -1197,14 +1285,23 @@ impl FnDecoder {
                 };
                 self.push(s, cx, code, res, kind, m)
             }
-            FUNC_GEP => {
-                let flags = r.next(s)?;
-                // inbounds (bit 0); nusw and nuw (bits 1, 2) are dropped.
-                if flags & !7 != 0 {
-                    return Err(bad());
-                }
-                let src_ty = bc_ty(s, cx, r.next(s)?)?;
-                let (base, bt) = self.pair(s, cx, &mut r, m)?;
+            FUNC_GEP | FUNC_GEP_OLD | FUNC_INBOUNDS_GEP_OLD => {
+                let (inbounds, src_ty, base, bt) = if code == FUNC_GEP {
+                    let flags = r.next(s)?;
+                    // inbounds (bit 0); nusw and nuw (bits 1, 2) are dropped.
+                    if flags & !7 != 0 {
+                        return Err(bad());
+                    }
+                    let src_ty = bc_ty(s, cx, r.next(s)?)?;
+                    let (base, bt) = self.pair(s, cx, &mut r, m)?;
+                    (flags & 1 != 0, src_ty, base, bt)
+                } else {
+                    let (base, bt, base_id) = self.pair_with_id(s, cx, &mut r, m)?;
+                    let src_ty = self
+                        .pointee_of_id(cx, base_id)
+                        .ok_or_else(|| s.unsupported(Feature::Instruction { code }))?;
+                    (code == FUNC_INBOUNDS_GEP_OLD, src_ty, base, bt)
+                };
                 let mut idx = Vec::new();
                 m.reserve(&mut idx, r.left())?;
                 while r.left() > 0 {
@@ -1223,14 +1320,34 @@ impl FnDecoder {
                     }
                     _ => return Err(bad()),
                 };
+                let mut result_pt = Some(src_ty);
+                for &iv in idx.iter().skip(1) {
+                    result_pt = match result_pt.and_then(|t| cx.types.get(t)) {
+                        Some(Type::Array { elem, .. }) | Some(Type::Vector { elem, .. }) => {
+                            Some(*elem)
+                        }
+                        Some(Type::Struct { fields, .. }) => match iv {
+                            Value::Const(cid) => match cx.consts.get(cid).map(|c| &c.value) {
+                                Some(Const::Int(n)) => {
+                                    usize::try_from(*n).ok().and_then(|i| fields.get(i).copied())
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                }
                 let ptr = self.intern(cx, Type::Ptr { space }, m)?;
                 let kind = InstKind::Gep {
                     src_ty,
                     base,
                     indices: idx.into_boxed_slice(),
-                    inbounds: flags & 1 != 0,
+                    inbounds,
                 };
-                self.push(s, cx, code, ptr, kind, m)
+                self.push(s, cx, code, ptr, kind, m)?;
+                self.set_last_pointee(result_pt);
+                Ok(())
             }
             FUNC_CALL => self.call(s, cx, &mut r, m),
             FUNC_DEBUG_LOC | FUNC_DEBUG_LOC_AGAIN | FUNC_BLOCKADDR_USERS => Ok(()),
@@ -1275,7 +1392,12 @@ impl FnDecoder {
     ) -> Result<(), Error> {
         let code = FUNC_PHI;
         let bad = || s.malformed(B, code);
-        let ty = bc_ty(s, cx, r.next(s)?)?;
+        let ty_raw = r.next(s)?;
+        let ty = bc_ty(s, cx, ty_raw)?;
+        let phi_pt = cx
+            .bc_types
+            .pointee(ty_raw)
+            .and_then(|p| cx.bc_types.ty(u64::from(p)));
         let n = r.left() / 2;
         let fmf = if !r.left().is_multiple_of(2) {
             let raw = r.ops.last().copied().ok_or_else(bad)?;
@@ -1311,7 +1433,9 @@ impl FnDecoder {
             incoming: incoming.into_boxed_slice(),
             fmf,
         };
-        self.push(s, cx, code, ty, kind, m)
+        self.push(s, cx, code, ty, kind, m)?;
+        self.set_last_pointee(phi_pt);
+        Ok(())
     }
 
     /// `CALL: [paramattrs, cc, fmf?, fnty, callee, args...]`.
@@ -1338,11 +1462,24 @@ impl FnDecoder {
         } else {
             FastMath::NONE
         };
-        if cc_info & CALL_EXPLICIT_TYPE == 0 {
-            // The typed-pointer spelling that derives the function type from the callee.
-            return Err(s.unsupported(Feature::Instruction { code }));
-        }
-        let fn_bc = r.next(s)?;
+        let (fn_bc, callee) = if cc_info & CALL_EXPLICIT_TYPE != 0 {
+            let fn_bc = r.next(s)?;
+            let (callee, _) = self.pair(s, cx, r, m)?;
+            (fn_bc, callee)
+        } else {
+            // Legacy typed-pointer spelling (pre-3.7): derive function bitcode type from callee.
+            let (callee, _, callee_id) = self.pair_with_id(s, cx, r, m)?;
+            let fn_bc = cx
+                .values
+                .get(callee_id as usize)
+                .and_then(|mv| {
+                    mv.object_bc_type
+                        .or_else(|| mv.bc_type.and_then(|t| cx.bc_types.pointee(u64::from(t))))
+                })
+                .map(u64::from)
+                .ok_or_else(|| s.unsupported(Feature::Instruction { code }))?;
+            (fn_bc, callee)
+        };
         let fn_ty = bc_ty(s, cx, fn_bc)?;
         let (ret, params, vararg) = match cx.types.get(fn_ty) {
             Some(Type::Function {
@@ -1370,7 +1507,6 @@ impl FnDecoder {
             (false, false, true) => TailKind::NoTail,
             _ => return Err(bad()),
         };
-        let (callee, _) = self.pair(s, cx, r, m)?;
         let target = self.callee(cx, callee, fn_ty);
         let dropped = matches!(target, Target::Intrinsic(_, DeclClass::Drop(_)));
         let mut args = Vec::new();

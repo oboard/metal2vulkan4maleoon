@@ -129,6 +129,8 @@ pub(crate) const METADATA_ATTACHMENT: u32 = 11;
 pub(crate) const FUNC_DECLAREBLOCKS: u32 = 1;
 pub(crate) const FUNC_BINOP: u32 = 2;
 pub(crate) const FUNC_CAST: u32 = 3;
+pub(crate) const FUNC_GEP_OLD: u32 = 4;
+pub(crate) const FUNC_SELECT: u32 = 5;
 pub(crate) const FUNC_EXTRACTELT: u32 = 6;
 pub(crate) const FUNC_INSERTELT: u32 = 7;
 pub(crate) const FUNC_SHUFFLEVEC: u32 = 8;
@@ -141,10 +143,12 @@ pub(crate) const FUNC_UNREACHABLE: u32 = 15;
 pub(crate) const FUNC_PHI: u32 = 16;
 pub(crate) const FUNC_ALLOCA: u32 = 19;
 pub(crate) const FUNC_LOAD: u32 = 20;
+pub(crate) const FUNC_STORE_OLD: u32 = 24;
 pub(crate) const FUNC_EXTRACTVAL: u32 = 26;
 pub(crate) const FUNC_INSERTVAL: u32 = 27;
 pub(crate) const FUNC_CMP2: u32 = 28;
 pub(crate) const FUNC_VSELECT: u32 = 29;
+pub(crate) const FUNC_INBOUNDS_GEP_OLD: u32 = 30;
 pub(crate) const FUNC_DEBUG_LOC_AGAIN: u32 = 33;
 pub(crate) const FUNC_CALL: u32 = 34;
 pub(crate) const FUNC_DEBUG_LOC: u32 = 35;
@@ -163,7 +167,7 @@ pub(crate) const FUNC_BLOCKADDR_USERS: u32 = 60;
 /// ATOMICRMW_OLD, RESUME, LANDINGPAD_OLD, STOREATOMIC_OLD, LANDINGPAD, CLEANUPRET, CATCHRET,
 /// CATCHPAD, CLEANUPPAD, CATCHSWITCH, OPERAND_BUNDLE, CALLBR.
 pub(crate) const FUNC_UNSUPPORTED: &[u32] = &[
-    4, 5, 13, 23, 24, 30, 31, 37, 38, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
+    13, 23, 31, 37, 38, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
 ];
 /// Debug records (`DEBUG_RECORD_VALUE` … `DEBUG_RECORD_LABEL`, LLVM 19+): debug info, which the IR
 /// does not keep, like `DEBUG_LOC`.
