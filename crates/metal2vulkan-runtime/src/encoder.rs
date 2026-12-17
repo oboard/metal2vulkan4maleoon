@@ -1364,7 +1364,11 @@ impl EncoderCore {
         }
         let fresh = noted.fresh(uses, into);
         self.record_aliased(stages, fresh);
-        self.touch_reaching(uses, resident);
+        if resident.is_empty() {
+            self.touch_reaching(fresh, resident);
+        } else {
+            self.touch_reaching(uses, resident);
+        }
         noted.note(stages, (uses, resident), into);
         Ok(())
     }

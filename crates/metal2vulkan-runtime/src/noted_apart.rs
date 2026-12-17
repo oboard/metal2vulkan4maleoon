@@ -41,6 +41,9 @@ pub(super) struct NotedApart {
     /// Its uses as given, and the keys of them it reached through the resident set alone, in
     /// order.
     uses: Vec<Use<ResourceKey>>,
+    /// Per-part deduplication set of all uses already recorded into the current `NotedInto`
+    /// state (capped at 128 entries to keep linear scan cache-hot).
+    seen: Vec<Use<ResourceKey>>,
     resident: Vec<ResourceKey>,
     /// The encoder's parts and held images then.
     parts: usize,
@@ -68,19 +71,27 @@ pub(super) struct NotedInto {
 
 impl NotedApart {
     /// Whether a command of `stages` with `uses`, of which it reaches the keys `resident`
-    /// through the resident set alone, noted into `into`, is the last one noted (the module
-    /// docs).
+    /// through the resident set alone, noted into `into`, is already covered by what was noted
+    /// into this exact `into` state.
     pub(super) fn holds(
         &self,
         stages: vk::PipelineStageFlags2,
         (uses, resident): (&[Use<ResourceKey>], &BTreeSet<ResourceKey>),
         into: NotedInto,
     ) -> bool {
-        self.core == Some(into.core)
-            && self.stages == stages
-            && self.into() == into
-            && *self.uses == *uses
-            && self.resident.iter().eq(resident)
+        if self.core != Some(into.core) || self.into() != into {
+            return false;
+        }
+        if self.stages == stages && *self.uses == *uses && self.resident.iter().eq(resident) {
+            return true;
+        }
+        // Fast per-pass deduplication for alternating 2D UI draws with empty resident set:
+        // if every use was already recorded into this same `NotedInto` state and stages are
+        // already a subset of the part's recorded stages, nothing needs to be recorded again.
+        resident.is_empty()
+            && self.resident.is_empty()
+            && self.stages.contains(stages)
+            && uses.iter().all(|u| self.seen.contains(u))
     }
 
     /// Keep the command just noted, of `stages` with `uses`, of which it reached the keys
@@ -91,22 +102,35 @@ impl NotedApart {
         (uses, resident): (&[Use<ResourceKey>], &BTreeSet<ResourceKey>),
         into: NotedInto,
     ) {
-        self.core = Some(into.core);
-        self.stages = stages;
+        let same_into = self.core == Some(into.core) && NotedApart::into(self) == into;
+        if same_into {
+            self.stages |= stages;
+        } else {
+            self.core = Some(into.core);
+            self.stages = stages;
+            self.seen.clear();
+            self.parts = into.parts;
+            self.held = into.held;
+            self.rebinds = into.rebinds;
+            self.aliases = into.aliases;
+        }
         // Its storage is kept from one command to the next.
         self.uses.clear();
         self.uses.extend_from_slice(uses);
         self.resident.clear();
         self.resident.extend(resident);
-        self.parts = into.parts;
-        self.held = into.held;
-        self.rebinds = into.rebinds;
-        self.aliases = into.aliases;
+        if resident.is_empty() {
+            for used in uses {
+                if self.seen.len() < 128 && !self.seen.contains(used) {
+                    self.seen.push(used.clone());
+                }
+            }
+        }
     }
 
     /// The uses of `uses`, a command noted into `into`, that the encoder's current part may
-    /// lack: all of them, unless the last command noted was noted into `into`, then those that
-    /// differ from its use at the same position (the module docs).
+    /// lack: all of them, unless the last command noted was noted into `into`, then those not
+    /// already recorded in `seen` (the module docs).
     pub(super) fn fresh<'s>(
         &'s mut self,
         uses: &'s [Use<ResourceKey>],
@@ -116,14 +140,13 @@ impl NotedApart {
             return uses;
         }
         self.fresh.clear();
+        let seen = &self.seen;
         let last = &self.uses;
-        let differ = |(at, used): &(usize, &Use<ResourceKey>)| last.get(*at) != Some(*used);
-        self.fresh.extend(
-            uses.iter()
-                .enumerate()
-                .filter(differ)
-                .map(|(_, used)| used.clone()),
-        );
+        for (at, used) in uses.iter().enumerate() {
+            if last.get(at) != Some(used) && !seen.contains(used) {
+                self.fresh.push(used.clone());
+            }
+        }
         &self.fresh
     }
 

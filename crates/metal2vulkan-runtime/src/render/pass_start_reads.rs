@@ -339,6 +339,9 @@ impl PassStartReads {
     /// pass's earlier instances (`compute_after`), as the draw's dispatches before its own
     /// instance do (`render.rs`).
     pub(super) fn announce(&self, device: &Device, uses: &[Use<ResourceKey>], compute_after: bool) {
+        if self.fragment.0.is_empty() && !uses.iter().any(|u| !u.write.is_empty()) {
+            return;
+        }
         let in_place = uses.iter().find_map(|used| {
             let range = bytes(used)?;
             let vertex = !(used.read.stages & VERTEX_READS).is_empty();
