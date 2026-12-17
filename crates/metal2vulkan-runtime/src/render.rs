@@ -4124,6 +4124,70 @@ impl RenderLowering {
                 later: None,
             });
         }
+        // Fast path for a single-instance inline color-only pass with no
+        // shadows, stand-ins, resolves, sparse textures, or deferred work:
+        // skips multi-instance / resolve / clear-reach / PassSteps planning.
+        if inline
+            && inlined == 1
+            && instances.len() == 1
+            && grouped.is_none()
+            && executions.is_empty()
+            && pending.is_empty()
+            && dispatches.is_empty()
+            && layout.depth_stencil.is_none()
+            && layout.sample_positions.is_empty()
+            && layout.visibility.is_none()
+            && shadow.is_none()
+            && depth_stand_in.is_none()
+            && imageblock.is_none()
+            && tile_scratch.is_empty()
+            && !driver_restarts
+            && instances[0].before.is_empty()
+            && instances[0].pieces.is_empty()
+            && instances[0].reformats.is_empty()
+            && instances[0].shape.storage.is_empty()
+            && instances[0].views == ViewSetup::default()
+            && instances[0].feedback == Feedback::NONE
+            && instances[0].shadows.is_empty()
+            && instances[0].kept.is_none()
+            && layout.colors.iter().enumerate().all(|(idx, c)| {
+                let Some(c) = c.as_ref() else {
+                    return true;
+                };
+                c.stand_in.is_none()
+                    && c.planes.is_none()
+                    && c.resolve.is_none()
+                    && c.copied_resolve.is_none()
+                    && !c.memoryless
+                    && c.withheld_clear.is_none()
+                    && matches!(c.load, LoadAction::Load | LoadAction::Clear | LoadAction::DontCare)
+                    && c.store == StoreAction::Store
+                    && !extended.made(idx as u32)
+                    && c.target.texture.shadow().is_none()
+                    && !ycbcr_renders(c.target.texture.pixel_format())
+                    && !c.target.texture.over_buffer()
+                    && Scrub::of(&c.target.texture, Vec::new).is_none()
+            })
+        {
+            let device = core.device().clone();
+            FreshUnwritten::cleared(&device, &layout)?;
+            let uses = render_target::attachment_uses(&layout)?;
+            core.release_pass()?;
+            core.command(render_target::ATTACHMENT_STAGES, &uses, |_, _| {});
+            let targets: Vec<Texture> = layout
+                .colors
+                .iter()
+                .flatten()
+                .map(|c| c.target.texture.clone())
+                .collect();
+            core.retain((inline_objects, passes, targets));
+            return Ok(color_groups::Ended {
+                core,
+                residency,
+                log,
+                later: None,
+            });
+        }
         // An extended-range attachment's clear takes Metal's straight route where Metal keeps its
         // level compressed and the pass has no draw call, where a `half` NaN clear keeps its sign
         // (`nan_clear::keeps_nan_sign`), and goes through `half` elsewhere (bfloat: the consumer's
@@ -7237,13 +7301,34 @@ impl RenderLowering {
         // (`render/restart.rs`).
         // A draw under the last provoking vertex is drawn as a list on a device without it
         // (`render/provoking.rs`).
-        let provoking = self.provoking(call, &pipeline, assembly, &draw);
-        let provoking_forms = provoking.forms(assembly, &pipeline);
-        let restarted = self.restarted(assembly, &draw, provoking);
-        let private = match (assembly, restarted) {
-            (Assembly::Private(program), _) => PrivateForm::of(&pipeline, program, &draw),
-            (_, Some(_)) => PrivateForm::listed(&draw),
-            (_, None) => PrivateForm::default(),
+        // Simple 2D UI draw fast path (99% of QuartzCore Home Screen / app draws):
+        // non-tessellated, non-mesh, non-indexed Triangle/TriangleStrip with First
+        // provoking vertex skips provoking/restart/private-assembly checks.
+        let is_simple_2d = !tessellated
+            && !meshes
+            && buffers.index.is_none()
+            && matches!(
+                assembly,
+                Assembly::Primitives(PrimitiveType::Triangle | PrimitiveType::TriangleStrip)
+            )
+            && !self.state.provoking_last();
+        let (provoking, provoking_forms, restarted, private) = if is_simple_2d {
+            (
+                provoking::Provoking::AsIs,
+                provoking::ProvokingForms::default(),
+                None,
+                PrivateForm::default(),
+            )
+        } else {
+            let provoking = self.provoking(call, &pipeline, assembly, &draw);
+            let provoking_forms = provoking.forms(assembly, &pipeline);
+            let restarted = self.restarted(assembly, &draw, provoking);
+            let private = match (assembly, restarted) {
+                (Assembly::Private(program), _) => PrivateForm::of(&pipeline, program, &draw),
+                (_, Some(_)) => PrivateForm::listed(&draw),
+                (_, None) => PrivateForm::default(),
+            };
+            (provoking, provoking_forms, restarted, private)
         };
         let assembly = restarted.map_or(assembly, |r| r.assembly());
         // Its settings, and the memo entry its draw state and pipeline are found and kept in

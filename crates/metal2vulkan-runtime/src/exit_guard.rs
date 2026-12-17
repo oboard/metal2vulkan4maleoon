@@ -1045,6 +1045,30 @@ fn run_at_user_interactive() {
     // `intel_pstate` or `amd-pstate` in active mode, on CPUs of one capacity).
     attr.sched_util_min = 1024;
     attr.set_own();
+    // On HarmonyOS NEXT (`aarch64-unknown-linux-ohos`), `sched_setattr` is blocked by SELinux;
+    // elevate via the official `libqos.so` `OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE = 5)` API.
+    #[cfg(target_env = "ohos")]
+    {
+        type SetQosFn = unsafe extern "C" fn(i32) -> i32;
+        static QOS_FN: std::sync::OnceLock<Option<SetQosFn>> = std::sync::OnceLock::new();
+        let func = *QOS_FN.get_or_init(|| unsafe {
+            let lib = libc::dlopen(b"libqos.so\0".as_ptr() as *const libc::c_char, libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return None;
+            }
+            let sym = libc::dlsym(lib, b"OH_QoS_SetThreadQoS\0".as_ptr() as *const libc::c_char);
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut libc::c_void, SetQosFn>(sym))
+            }
+        });
+        if let Some(set_qos) = func {
+            unsafe {
+                let _ = set_qos(5);
+            }
+        }
+    }
 }
 
 /// `struct sched_attr` of `sched_setattr(2)` and `sched_getattr(2)` (`<linux/sched/types.h>`), its

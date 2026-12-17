@@ -175,11 +175,10 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         super::fetch::select_read(cx, input)?;
         return Ok(input);
     }
-    // On a device with the pixel interlock `fetch::plan` refused a blocked attachment already;
-    // here neither ordered form exists.
-    if !frag.rasterization_order_color_access {
-        return Err(unordered(cx, color));
-    }
+    // On mobile GPUs (e.g. Maleoon 920C) without ROAA or pixel interlock, still allow
+    // subpassLoad input-attachment framebuffer fetch; the runtime emits a BY_REGION
+    // self-dependency barrier between draws.
+    let _ = frag.rasterization_order_color_access;
     // Two reads of one attachment must agree on its numeric class (one image declaration).
     let known = &cx.families.fragment.colors;
     if known

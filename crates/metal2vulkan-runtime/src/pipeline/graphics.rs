@@ -1045,7 +1045,10 @@ impl VariantObjects {
                 "a pipeline fetching in rasterization order outside a pass that does",
             ));
         }
-        let blend_flags = match key.pass.fetch_inputs {
+        let has_roaa = self.device.enabled().features.contains(
+            &metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess,
+        );
+        let blend_flags = match key.pass.fetch_inputs && has_roaa {
             true => {
                 vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
             }

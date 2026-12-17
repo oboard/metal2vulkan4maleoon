@@ -110,7 +110,8 @@ use std::collections::BTreeMap;
 /// in rasterization order (`lower::fragment::fetch`): where the device has
 /// `rasterizationOrderColorAttachmentAccess`.
 pub(crate) fn through_inputs(profile: &DeviceProfile) -> bool {
-    profile.fragment().rasterization_order_color_access
+    let fragment = profile.fragment();
+    fragment.rasterization_order_color_access || !fragment.pixel_interlock
 }
 
 /// Whether the compile layer reads `profile`'s fetched color attachments as storage images in the

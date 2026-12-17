@@ -1119,8 +1119,10 @@ fn graphics_requirements(
             .features
             .insert(VkFeature::VertexAttributeAccessBeyondStride);
     }
-    // Ordered framebuffer fetch: the subpass and pipeline flags need the feature.
-    if graphics.rasterization_order_attachment_access {
+    // Ordered framebuffer fetch: only require ROAA when the target device actually enables it.
+    if graphics.rasterization_order_attachment_access
+        && p.fields().fragment.rasterization_order_color_access
+    {
         requirements
             .features
             .insert(VkFeature::RasterizationOrderColorAttachmentAccess);

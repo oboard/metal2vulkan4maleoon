@@ -1099,11 +1099,20 @@ pub(super) unsafe fn write_sets(
 /// - **The writes compare by value** ([`SetWrite::same`], in order: each binding, element, type
 ///   and descriptor, a buffer's offset and range, an image's view, sampler and layout), so the set
 ///   is bound again only where every descriptor written is the one the command writes.
+const LAST_SET_ZERO_SLOTS: usize = 16;
+
 #[derive(Default)]
-pub(super) struct LastSetZero {
+struct LastSetZeroSlot {
+    key: u64,
     layout: vk::DescriptorSetLayout,
     set: vk::DescriptorSet,
     writes: Vec<SetWrite>,
+}
+
+#[derive(Default)]
+pub(super) struct LastSetZero {
+    slots: [LastSetZeroSlot; LAST_SET_ZERO_SLOTS],
+    next: usize,
 }
 
 impl LastSetZero {
@@ -1113,25 +1122,36 @@ impl LastSetZero {
         layout: vk::DescriptorSetLayout,
         writes: &[Write],
     ) -> Option<vk::DescriptorSet> {
-        let same = self.set != vk::DescriptorSet::null()
-            && self.layout == layout
-            && self.writes.len() == writes.len()
-            && (self.writes.iter().zip(writes))
-                .all(|(kept, write)| kept.same(&SetWrite::of(write)));
-        same.then_some(self.set)
+        let key = set_key(layout, writes);
+        for slot in &self.slots {
+            if slot.set != vk::DescriptorSet::null()
+                && slot.key == key
+                && slot.layout == layout
+                && slot.writes.len() == writes.len()
+                && (slot.writes.iter().zip(writes))
+                    .all(|(kept, write)| kept.same(&SetWrite::of(write)))
+            {
+                return Some(slot.set);
+            }
+        }
+        None
     }
 
-    /// Keep `set`, of `layout`, as written with `writes` (set 0's), over the last one's storage.
+    /// Keep `set`, of `layout`, as written with `writes` (set 0's), in the next ring slot.
     pub(super) fn keep(
         &mut self,
         layout: vk::DescriptorSetLayout,
         set: vk::DescriptorSet,
         writes: &[Write],
     ) {
-        self.layout = layout;
-        self.set = set;
-        self.writes.clear();
-        self.writes.extend(writes.iter().map(SetWrite::of));
+        let key = set_key(layout, writes);
+        let slot = &mut self.slots[self.next];
+        self.next = (self.next + 1) % LAST_SET_ZERO_SLOTS;
+        slot.key = key;
+        slot.layout = layout;
+        slot.set = set;
+        slot.writes.clear();
+        slot.writes.extend(writes.iter().map(SetWrite::of));
     }
 }
 
