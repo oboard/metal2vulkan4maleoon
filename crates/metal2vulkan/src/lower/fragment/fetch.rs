@@ -335,10 +335,12 @@ pub(crate) fn interlock_orders(p: &DeviceProfile) -> bool {
     !f.rasterization_order_color_access && f.pixel_interlock
 }
 
-/// Whether `p` orders framebuffer fetch through rasterization-order input attachments (lavapipe):
-/// rasterization-order color attachment access, which [`interlock_orders`] excludes.
+/// Whether `p` orders framebuffer fetch through input attachments (lavapipe with ROAA, or
+/// mobile GPUs without ROAA/pixel interlock via BY_REGION self-dependency), which
+/// [`interlock_orders`] excludes.
 pub(crate) fn inputs_order(p: &DeviceProfile) -> bool {
-    p.fields().fragment.rasterization_order_color_access
+    let f = p.fields().fragment;
+    f.rasterization_order_color_access || !f.pixel_interlock
 }
 
 /// Whether `pf` is a 16-bit float color format, whose blend of a `half` output of a module
@@ -1246,13 +1248,9 @@ pub(crate) fn extended_range_blend(
         alpha_operation: O::Add,
     };
     if !interlock_orders(p) {
-        let f = p.fields().fragment;
-        if !f.rasterization_order_color_access {
-            return Err(Unsupported::needs(
-                Feature::FramebufferFetch,
-                Capability::Feature(VkFeature::FragmentShaderPixelInterlock),
-            ));
-        }
+        // Mobile GPUs without ROAA or pixel interlock still blend extended-range attachments
+        // over input attachments with BY_REGION self-dependency barriers.
+        let _ = p.fields().fragment.rasterization_order_color_access;
         // The blend over the input attachment: the attachment's raw format a color attachment,
         // and the blend Metal's model's.
         if form.padded() || form.bfloat() {
