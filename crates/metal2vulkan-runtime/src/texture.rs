@@ -438,6 +438,9 @@ pub(super) struct TextureShared {
     /// (`texture/ycbcr_image.rs`): a slot of a function that reads it only so binds them, not the
     /// image. `None` for every other texture, a view of one among them.
     planes_in_place: Option<PlanesInPlace>,
+    /// Single-attachment `VkFramebuffer` cache keyed by `(render_pass, image_view, extent, layers)`.
+    /// Destroyed in `TextureShared::drop` before `self.storage` releases the image views.
+    cached_framebuffers: Mutex<Vec<((vk::RenderPass, vk::ImageView, [u32; 2], u32), vk::Framebuffer)>>,
 }
 
 impl Drop for TextureShared {
@@ -454,6 +457,18 @@ impl Drop for TextureShared {
             (Storage::Texels(texels), _) => (Owned::TextureTexels, texels.buffer.device()),
         };
         device.shared().counts.churn.released(owned);
+        if let Ok(mut fbs) = self.cached_framebuffers.lock() {
+            if !fbs.is_empty() {
+                if let Some(_busy) = crate::exit_guard::enter() {
+                    let vk = device.shared().vk();
+                    for (_, fb) in fbs.drain(..) {
+                        // SAFETY: command buffers retain `Texture` until GPU completion, and
+                        // `TextureShared::drop` runs before `self.storage` drops its image views.
+                        unsafe { crate::release::object(vk, fb) };
+                    }
+                }
+            }
+        }
         let id = self.id.id().0;
         if id != 0 {
             let (device, keeper): (&Device, Option<Box<dyn Any + Send + Sync>>) =
@@ -4070,6 +4085,7 @@ impl Texture {
             heap,
             facts: OnceLock::new(),
             planes_in_place,
+            cached_framebuffers: Mutex::new(Vec::new()),
         }));
         if let Some(objects) = texture.0.storage.objects() {
             objects.object_made();
@@ -4789,6 +4805,56 @@ impl Texture {
         self.resource_options()
             .storage_mode()
             .expect("checked when the texture was made")
+    }
+
+    /// Look up or create a cached single-attachment `VkFramebuffer` owned by this texture.
+    /// Returns `None` if caching is skipped (buffer-backed texture or cache full).
+    pub(crate) fn cached_framebuffer(
+        &self,
+        device: &Device,
+        render_pass: vk::RenderPass,
+        view: vk::ImageView,
+        extent: [u32; 2],
+        layers: u32,
+    ) -> Result<Option<vk::Framebuffer>, Error> {
+        if self.over_buffer() || !matches!(self.0.storage, Storage::Image(_)) {
+            return Ok(None);
+        }
+        let key = (render_pass, view, extent, layers);
+        {
+            let fbs = lock(&self.0.cached_framebuffers);
+            if let Some(&(_, fb)) = fbs.iter().find(|(k, _)| *k == key) {
+                return Ok(Some(fb));
+            }
+            if fbs.len() >= 8 {
+                return Ok(None);
+            }
+        }
+        let attachments = [view];
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&attachments)
+            .width(extent[0])
+            .height(extent[1])
+            .layers(layers);
+        let raw = unsafe { crate::creation::framebuffer(device.shared().vk(), &info) }?;
+        let mut fbs = lock(&self.0.cached_framebuffers);
+        if let Some(&(_, existing)) = fbs.iter().find(|(k, _)| *k == key) {
+            drop(fbs);
+            if let Some(_busy) = crate::exit_guard::enter() {
+                unsafe { crate::release::object(device.shared().vk(), raw) };
+            }
+            return Ok(Some(existing));
+        }
+        if fbs.len() < 8 {
+            fbs.push((key, raw));
+            return Ok(Some(raw));
+        }
+        drop(fbs);
+        if let Some(_busy) = crate::exit_guard::enter() {
+            unsafe { crate::release::object(device.shared().vk(), raw) };
+        }
+        Ok(None)
     }
 
     /// `cpuCacheMode`.

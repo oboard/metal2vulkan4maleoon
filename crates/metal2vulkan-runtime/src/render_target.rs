@@ -541,6 +541,10 @@ impl RenderPassObject {
         self.owner = Owner::Device;
         self.raw
     }
+
+    pub(super) fn is_kept(&self) -> bool {
+        self.owner == Owner::Device
+    }
 }
 
 impl Drop for RenderPassObject {
@@ -564,10 +568,14 @@ pub(super) struct FramebufferObject {
     device: Device,
     pub(super) raw: vk::Framebuffer,
     placeholders: Vec<Arc<Placeholder>>,
+    kept: bool,
 }
 
 impl Drop for FramebufferObject {
     fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
         // As for `RenderPassObject`.
         let Some(_busy) = exit_guard::enter() else {
             return;
@@ -2042,6 +2050,28 @@ pub(super) fn framebuffer_over(
     } else {
         1
     };
+    if attachments.len() == 1
+        && placeholders.is_empty()
+        && pass.is_kept()
+        && layout.depth_stencil.is_none()
+    {
+        if let Some(color) = layout.colors.iter().flatten().next() {
+            if let Some(raw) = color.target.texture.cached_framebuffer(
+                device,
+                pass.raw,
+                attachments[0],
+                extent,
+                layers,
+            )? {
+                return Ok(FramebufferObject {
+                    device: device.clone(),
+                    raw,
+                    placeholders: Vec::new(),
+                    kept: true,
+                });
+            }
+        }
+    }
     let mut made = made_framebuffer(device, pass, &attachments, extent, layers)?;
     made.placeholders = placeholders;
     Ok(made)
@@ -2071,6 +2101,7 @@ fn made_framebuffer(
         device: device.clone(),
         raw,
         placeholders: Vec::new(),
+        kept: false,
     })
 }
 
