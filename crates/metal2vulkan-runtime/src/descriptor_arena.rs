@@ -283,6 +283,22 @@ impl DescriptorArena {
         }
     }
 
+    pub(crate) fn find_key(
+        &mut self,
+        key: u64,
+        layout: vk::DescriptorSetLayout,
+        writes: &[Write],
+    ) -> Option<vk::DescriptorSet> {
+        let own = match self.shut {
+            true => None,
+            false => (self.sets.as_mut()).and_then(|sets| sets.find_key(key, layout, writes)),
+        };
+        match &self.lent {
+            Some(lent) if own.is_none() => lock(lent).find_key(key, layout, writes),
+            _ => own,
+        }
+    }
+
     /// Keep `set`, of `layout`, written with `writes`, once its command recorded
     /// (`binding::SetCache::keep`): in the arena lent where one is, whose pools it came from.
     /// Kept in none of its own once it is [`shut`](Self::shut).
@@ -295,6 +311,20 @@ impl DescriptorArena {
         match (&self.lent, self.shut) {
             (Some(lent), _) => lock(lent).keep(layout, set, writes),
             (None, false) => self.sets.get_or_insert_default().keep(layout, set, writes),
+            (None, true) => {}
+        }
+    }
+
+    pub(crate) fn keep_key(
+        &mut self,
+        key: u64,
+        layout: vk::DescriptorSetLayout,
+        set: vk::DescriptorSet,
+        writes: &[Write],
+    ) {
+        match (&self.lent, self.shut) {
+            (Some(lent), _) => lock(lent).keep_key(key, layout, set, writes),
+            (None, false) => self.sets.get_or_insert_default().keep_key(key, layout, set, writes),
             (None, true) => {}
         }
     }

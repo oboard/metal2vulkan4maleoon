@@ -8265,36 +8265,46 @@ impl RenderLowering {
             .transpose()?;
         let pipeline_objects = variant.pipeline();
         let mut blobs = Vec::new();
-        for (index, module) in pipeline_objects.stages.iter().enumerate() {
-            // A tessellation pipeline's synthesized stages are its vertex function's.
-            let stage = match module.stage {
-                metal2vulkan::vk::ShaderStage::FRAGMENT => Stage::Fragment,
-                metal2vulkan::vk::ShaderStage::TASK_EXT => Stage::Object,
-                metal2vulkan::vk::ShaderStage::MESH_EXT => Stage::Mesh,
-                // An emulated object or mesh function's compute stage: the object function's first,
-                // where the pipeline has one.
-                metal2vulkan::vk::ShaderStage::COMPUTE
-                    if pipeline_objects.stages.get(index + 1).is_some_and(|next| {
-                        next.stage == metal2vulkan::vk::ShaderStage::COMPUTE
-                    }) =>
-                {
-                    Stage::Object
+        if pipeline_objects
+            .stages
+            .iter()
+            .any(|m| m.constant_blob.is_some())
+        {
+            for (index, module) in pipeline_objects.stages.iter().enumerate() {
+                // A tessellation pipeline's synthesized stages are its vertex function's.
+                let stage = match module.stage {
+                    metal2vulkan::vk::ShaderStage::FRAGMENT => Stage::Fragment,
+                    metal2vulkan::vk::ShaderStage::TASK_EXT => Stage::Object,
+                    metal2vulkan::vk::ShaderStage::MESH_EXT => Stage::Mesh,
+                    // An emulated object or mesh function's compute stage: the object function's first,
+                    // where the pipeline has one.
+                    metal2vulkan::vk::ShaderStage::COMPUTE
+                        if pipeline_objects.stages.get(index + 1).is_some_and(|next| {
+                            next.stage == metal2vulkan::vk::ShaderStage::COMPUTE
+                        }) =>
+                    {
+                        Stage::Object
+                    }
+                    metal2vulkan::vk::ShaderStage::COMPUTE => Stage::Mesh,
+                    _ => Stage::Vertex,
+                };
+                if let Some(blob) = &module.constant_blob {
+                    blobs.push((stage, blob));
                 }
-                metal2vulkan::vk::ShaderStage::COMPUTE => Stage::Mesh,
-                _ => Stage::Vertex,
-            };
-            if let Some(blob) = &module.constant_blob {
-                blobs.push((stage, blob));
             }
         }
         let command = binding::Command {
             descriptor_bytes: &commands.descriptor_bytes,
             descriptor_ranges: &commands.descriptor_ranges,
-            root_tables: commands
-                .root_tables
-                .iter()
-                .map(|(stages, table)| (*stages, table))
-                .collect(),
+            root_tables: if commands.root_tables.is_empty() {
+                Vec::new()
+            } else {
+                commands
+                    .root_tables
+                    .iter()
+                    .map(|(stages, table)| (*stages, table))
+                    .collect()
+            },
             push_holes: &commands.push_holes,
             uses: &commands.uses,
             blobs,
@@ -8732,7 +8742,11 @@ impl RenderLowering {
                 .collect(),
             _ => Vec::new(),
         };
-        let heap_writes: Vec<_> = writes.extract_if(.., |write| write.set > 0).collect();
+        let heap_writes: Vec<_> = if writes.iter().any(|write| write.set > 0) {
+            writes.extract_if(.., |write| write.set > 0).collect()
+        } else {
+            Vec::new()
+        };
         // Set 0: pushed, or the encoder's last set where it holds the same writes, else one from
         // the command buffer's arena, written (`EncoderCore::set_zero`), with its dynamic
         // offsets.
@@ -8881,20 +8895,24 @@ impl RenderLowering {
         // The draw's steps before the pass (its copies, its index bounds or rewrite pass) read
         // what an earlier draw or tile dispatch of the encoder wrote behind a memory barrier: they
         // record before the draw's render pass instance instead, which follows the writer's.
-        let before_instance = !self.replaying && {
-            let reads: Vec<Use<ResourceKey>> = index
-                .into_iter()
-                .chain(indirect)
-                .filter_map(DrawSource::copy_reads)
-                .chain(
-                    bounds
-                        .iter()
-                        .flat_map(|bounded| bounded.uses().iter().cloned()),
-                )
-                .chain(rewrite.iter().flat_map(|pass| pass.uses().iter().cloned()))
-                .collect();
-            self.core.uses().written(&reads) && !self.unordered.written(&reads)
-        };
+        let before_instance = !self.replaying
+            && (index.is_some() || indirect.is_some() || bounds.is_some() || rewrite.is_some())
+            && {
+                let reads: Vec<Use<ResourceKey>> = index
+                    .into_iter()
+                    .chain(indirect)
+                    .filter_map(DrawSource::copy_reads)
+                    .chain(
+                        bounds
+                            .iter()
+                            .flat_map(|bounded| bounded.uses().iter().cloned()),
+                    )
+                    .chain(rewrite.iter().flat_map(|pass| pass.uses().iter().cloned()))
+                    .collect();
+                !reads.is_empty()
+                    && self.core.uses().written(&reads)
+                    && !self.unordered.written(&reads)
+            };
         // An emulated mesh draw's dispatch, or an emulated tessellation draw's scan, which reads
         // what an earlier draw or tile dispatch of the encoder wrote behind a memory barrier, or
         // writes what one read or wrote, records before the draw's render pass instance too.
@@ -8963,8 +8981,10 @@ impl RenderLowering {
         let mesh_before = match self.replaying {
             true => after_geometry,
             false => {
-                (self.core.uses().written(&mesh_uses) && !self.unordered.written(&mesh_uses))
-                    || (arguments.is_none() && self.core.uses().accessed(&mesh_uses))
+                (!mesh_uses.is_empty()
+                    && ((self.core.uses().written(&mesh_uses)
+                        && !self.unordered.written(&mesh_uses))
+                        || (arguments.is_none() && self.core.uses().accessed(&mesh_uses))))
                     || before_instance
             }
         };

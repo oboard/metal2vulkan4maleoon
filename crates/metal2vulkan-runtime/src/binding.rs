@@ -1099,7 +1099,7 @@ pub(super) unsafe fn write_sets(
 /// - **The writes compare by value** ([`SetWrite::same`], in order: each binding, element, type
 ///   and descriptor, a buffer's offset and range, an image's view, sampler and layout), so the set
 ///   is bound again only where every descriptor written is the one the command writes.
-const LAST_SET_ZERO_SLOTS: usize = 16;
+const LAST_SET_ZERO_SLOTS: usize = 32;
 
 #[derive(Default)]
 struct LastSetZeroSlot {
@@ -1122,7 +1122,15 @@ impl LastSetZero {
         layout: vk::DescriptorSetLayout,
         writes: &[Write],
     ) -> Option<vk::DescriptorSet> {
-        let key = set_key(layout, writes);
+        self.holds_key(set_key(layout, writes), layout, writes)
+    }
+
+    pub(super) fn holds_key(
+        &self,
+        key: u64,
+        layout: vk::DescriptorSetLayout,
+        writes: &[Write],
+    ) -> Option<vk::DescriptorSet> {
         for slot in &self.slots {
             if slot.set != vk::DescriptorSet::null()
                 && slot.key == key
@@ -1144,7 +1152,16 @@ impl LastSetZero {
         set: vk::DescriptorSet,
         writes: &[Write],
     ) {
-        let key = set_key(layout, writes);
+        self.keep_key(set_key(layout, writes), layout, set, writes);
+    }
+
+    pub(super) fn keep_key(
+        &mut self,
+        key: u64,
+        layout: vk::DescriptorSetLayout,
+        set: vk::DescriptorSet,
+        writes: &[Write],
+    ) {
         let slot = &mut self.slots[self.next];
         self.next = (self.next + 1) % LAST_SET_ZERO_SLOTS;
         slot.key = key;
@@ -1156,7 +1173,7 @@ impl LastSetZero {
 }
 
 /// The most sets 0 one generation of a [`SetCache`] keeps.
-const SETS_KEPT: usize = 128;
+const SETS_KEPT: usize = 512;
 
 /// The sets 0 a [`Generation`] makes room for at its first set; it grows past them to
 /// [`SETS_KEPT`]. A command buffer's commands write a few sets as a rule (one per pipeline state
@@ -1260,7 +1277,7 @@ impl Generation {
 
 /// The hash a [`SetCache`] keeps a set of `layout` holding `writes` under: of what
 /// [`SetWrite::same`] compares.
-fn set_key(layout: vk::DescriptorSetLayout, writes: &[Write]) -> u64 {
+pub(super) fn set_key(layout: vk::DescriptorSetLayout, writes: &[Write]) -> u64 {
     use ash::vk::Handle;
     use std::hash::Hasher;
     let mut hasher = crate::key_hash::KeyHasher::default();
@@ -1293,7 +1310,15 @@ impl SetCache {
         layout: vk::DescriptorSetLayout,
         writes: &[Write],
     ) -> Option<vk::DescriptorSet> {
-        let key = set_key(layout, writes);
+        self.find_key(set_key(layout, writes), layout, writes)
+    }
+
+    pub(super) fn find_key(
+        &mut self,
+        key: u64,
+        layout: vk::DescriptorSetLayout,
+        writes: &[Write],
+    ) -> Option<vk::DescriptorSet> {
         let newer = &self.generations[self.newer];
         if let Some(at) = newer.find(key, layout, writes) {
             return Some(newer.sets[at].set);
@@ -1313,6 +1338,16 @@ impl SetCache {
         writes: &[Write],
     ) {
         self.keep_under(set_key(layout, writes), (layout, set), writes);
+    }
+
+    pub(super) fn keep_key(
+        &mut self,
+        key: u64,
+        layout: vk::DescriptorSetLayout,
+        set: vk::DescriptorSet,
+        writes: &[Write],
+    ) {
+        self.keep_under(key, (layout, set), writes);
     }
 
     /// Keep the set in the newer generation under `key`: where it is full, it becomes the older
@@ -1336,6 +1371,7 @@ impl SetCache {
 /// set is never kept.
 #[must_use]
 pub(super) struct WrittenSet {
+    pub(super) key: u64,
     pub(super) layout: vk::DescriptorSetLayout,
     pub(super) set: vk::DescriptorSet,
 }

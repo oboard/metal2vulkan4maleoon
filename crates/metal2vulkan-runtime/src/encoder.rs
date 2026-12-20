@@ -609,15 +609,17 @@ impl EncoderCore {
     ) -> Result<(Option<vk::DescriptorSet>, Option<WrittenSet>), Error> {
         binding::dynamic_writes(writes, objects.dynamic_bindings(), offsets);
         let layout = objects.set_zero_layout();
+        let mut key = 0u64;
         if let Some(layout) = layout {
-            if let Some(set) = self.last_set_zero.holds(layout, writes) {
+            key = binding::set_key(layout, writes);
+            if let Some(set) = self.last_set_zero.holds_key(key, layout, writes) {
                 self.device().shared().counts.set_zero_set_reused();
                 return Ok((Some(set), None));
             }
-            let found = (self.command_buffer().state().descriptors).find(layout, writes);
+            let found = (self.command_buffer().state().descriptors).find_key(key, layout, writes);
             if let Some(set) = found {
                 self.device().shared().counts.set_zero_set_found();
-                self.last_set_zero.keep(layout, set, writes);
+                self.last_set_zero.keep_key(key, layout, set, writes);
                 return Ok((Some(set), None));
             }
         }
@@ -627,7 +629,7 @@ impl EncoderCore {
         // unused in its pool).
         unsafe { binding::write_sets(self.device(), set.as_slice(), writes) }?;
         let written = match (layout, set) {
-            (Some(layout), Some(set)) => Some(WrittenSet { layout, set }),
+            (Some(layout), Some(set)) => Some(WrittenSet { key, layout, set }),
             _ => None,
         };
         Ok((set, written))
@@ -638,8 +640,8 @@ impl EncoderCore {
     /// and the command buffer's later ones (`binding::SetCache`): kept only once the command
     /// records, so every object its writes name is held until the command buffer completes.
     pub(super) fn keep_set_zero(&mut self, written: WrittenSet, writes: &[Write]) {
-        self.last_set_zero.keep(written.layout, written.set, writes);
-        (self.command_buffer().state().descriptors).keep(written.layout, written.set, writes);
+        self.last_set_zero.keep_key(written.key, written.layout, written.set, writes);
+        (self.command_buffer().state().descriptors).keep_key(written.key, written.layout, written.set, writes);
     }
 
     /// The queue flags of the family its command buffer records for: its queue's `VkQueue`'s.

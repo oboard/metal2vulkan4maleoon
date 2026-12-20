@@ -1495,6 +1495,9 @@ impl<K: Copy + Ord + Hash> UnorderedWrites<K> {
     /// Whether one of the writes overlaps memory one of `uses` reads, as
     /// [`EncoderUses::written`] asks of every write of the encoder.
     pub(super) fn written(&self, uses: &[Use<K>]) -> bool {
+        if self.writes.is_empty() || uses.is_empty() {
+            return false;
+        }
         uses.iter()
             .filter(|read| read.tracked && !read.read.is_empty())
             .any(|read| {
@@ -1574,6 +1577,9 @@ impl<K: Copy + Ord + Hash> IndirectReads<K> {
     /// The stages in which a later draw with `uses` writes memory one of the reads read: empty
     /// where it writes none of it.
     pub(super) fn written_in(&self, uses: &[Use<K>]) -> vk::PipelineStageFlags2 {
+        if self.reads.uses.is_empty() || uses.is_empty() {
+            return vk::PipelineStageFlags2::empty();
+        }
         uses.iter()
             .filter(|used| !used.write.is_empty() && self.reads.meeting(used).next().is_some())
             .fold(vk::PipelineStageFlags2::empty(), |stages, used| {
@@ -1634,6 +1640,9 @@ impl<K: Copy + Ord + Hash> GeometryWrites<K> {
     /// fragment shader and the later draw's access types there. `None` where its fragment
     /// shader touches none of it.
     pub(super) fn barrier_before(&self, uses: &[Use<K>]) -> Option<Barrier> {
+        if self.writes.uses.is_empty() || uses.is_empty() {
+            return None;
+        }
         const FRAGMENT: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::FRAGMENT_SHADER;
         let mut src = Access::NONE;
         let mut dst = Access::NONE;
