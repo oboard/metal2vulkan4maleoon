@@ -268,21 +268,6 @@ impl DescriptorArena {
     /// The set 0 of `layout` holding `writes` that one of the command buffer's recorded commands
     /// wrote (`binding::SetCache::find`): of its own pools, or of the arena lent, which its own
     /// outlive. None of its own once it is [`shut`](Self::shut).
-    pub(crate) fn find(
-        &mut self,
-        layout: vk::DescriptorSetLayout,
-        writes: &[Write],
-    ) -> Option<vk::DescriptorSet> {
-        let own = match self.shut {
-            true => None,
-            false => (self.sets.as_mut()).and_then(|sets| sets.find(layout, writes)),
-        };
-        match &self.lent {
-            Some(lent) if own.is_none() => lock(lent).find(layout, writes),
-            _ => own,
-        }
-    }
-
     pub(crate) fn find_key(
         &mut self,
         key: u64,
@@ -302,19 +287,6 @@ impl DescriptorArena {
     /// Keep `set`, of `layout`, written with `writes`, once its command recorded
     /// (`binding::SetCache::keep`): in the arena lent where one is, whose pools it came from.
     /// Kept in none of its own once it is [`shut`](Self::shut).
-    pub(crate) fn keep(
-        &mut self,
-        layout: vk::DescriptorSetLayout,
-        set: vk::DescriptorSet,
-        writes: &[Write],
-    ) {
-        match (&self.lent, self.shut) {
-            (Some(lent), _) => lock(lent).keep(layout, set, writes),
-            (None, false) => self.sets.get_or_insert_default().keep(layout, set, writes),
-            (None, true) => {}
-        }
-    }
-
     pub(crate) fn keep_key(
         &mut self,
         key: u64,

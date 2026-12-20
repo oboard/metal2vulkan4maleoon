@@ -1116,15 +1116,6 @@ pub(super) struct LastSetZero {
 }
 
 impl LastSetZero {
-    /// The kept set, where it is of `layout` and holds `writes` (set 0's).
-    pub(super) fn holds(
-        &self,
-        layout: vk::DescriptorSetLayout,
-        writes: &[Write],
-    ) -> Option<vk::DescriptorSet> {
-        self.holds_key(set_key(layout, writes), layout, writes)
-    }
-
     pub(super) fn holds_key(
         &self,
         key: u64,
@@ -1146,15 +1137,6 @@ impl LastSetZero {
     }
 
     /// Keep `set`, of `layout`, as written with `writes` (set 0's), in the next ring slot.
-    pub(super) fn keep(
-        &mut self,
-        layout: vk::DescriptorSetLayout,
-        set: vk::DescriptorSet,
-        writes: &[Write],
-    ) {
-        self.keep_key(set_key(layout, writes), layout, set, writes);
-    }
-
     pub(super) fn keep_key(
         &mut self,
         key: u64,
@@ -1305,14 +1287,6 @@ pub(super) fn set_key(layout: vk::DescriptorSetLayout, writes: &[Write]) -> u64 
 impl SetCache {
     /// The kept set of `layout` that holds `writes` (set 0's), moved to the newer generation
     /// where it was in the older one.
-    pub(super) fn find(
-        &mut self,
-        layout: vk::DescriptorSetLayout,
-        writes: &[Write],
-    ) -> Option<vk::DescriptorSet> {
-        self.find_key(set_key(layout, writes), layout, writes)
-    }
-
     pub(super) fn find_key(
         &mut self,
         key: u64,
@@ -1331,15 +1305,6 @@ impl SetCache {
     }
 
     /// Keep `set`, of `layout`, as written with `writes` (set 0's), once its command recorded.
-    pub(super) fn keep(
-        &mut self,
-        layout: vk::DescriptorSetLayout,
-        set: vk::DescriptorSet,
-        writes: &[Write],
-    ) {
-        self.keep_under(set_key(layout, writes), (layout, set), writes);
-    }
-
     pub(super) fn keep_key(
         &mut self,
         key: u64,
