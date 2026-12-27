@@ -6854,6 +6854,17 @@ impl RenderLowering {
             .collect()
     }
 
+    /// Whether the pass has any extended-range color attachment (`BGR10_XR`, `BGRA10_XR`,
+    /// `RGB10A8_2P_XR10` and their sRGB twins), excluding padded and bfloat forms.
+    fn has_extended_color(&self) -> bool {
+        self.layout.colors.iter().any(|c| {
+            c.as_ref().is_some_and(|c| {
+                ExtendedRange::of(c.target.texture.pixel_format())
+                    .is_some_and(|form| !form.padded() && !form.bfloat())
+            })
+        })
+    }
+
     /// Announce `extended-range-blends-stored-codes` at a draw whose state blends into, or
     /// reads (a fetch, or the interlocked storage form an extended-range blend takes), an
     /// extended-range color of the pass an earlier draw or execution of the pass may have
@@ -6864,41 +6875,44 @@ impl RenderLowering {
     /// runtime stores the codes at each draw. Not a color whose `half` shadow the draw held
     /// (`render/extended_shadow.rs`), which reads what Metal's tile memory holds.
     fn degrade_extended_range_blends(&mut self) {
-        let extended = self.extended_colors();
-        if extended.is_empty() {
+        if !self.has_extended_color() {
             return;
         }
-        let (seen, written, draw) = {
+        let (seen, draw) = {
             let Some(RenderStateKind::Graphics(state)) =
                 self.pipeline.as_ref().map(RenderPipelineState::kind)
             else {
                 return;
             };
             let graphics = &state.base().graphics;
-            let reads = |index: u32| extended_shadow::reads_color(graphics, index);
-            let writes = |index: u32| extended_shadow::writes_color(graphics, index);
-            let seen: Vec<String> = extended
-                .iter()
-                .filter(|&(&index, _)| {
-                    reads(index)
-                        && self.extended_written.contains(&index)
-                        && !self.extended.held(index)
-                })
-                .map(|(index, format)| format!("color {index}, {format:?}"))
-                .collect();
-            let written: Vec<u32> = extended
-                .keys()
-                .copied()
-                .filter(|&index| writes(index))
-                .collect();
-            // The notice names the draw: its fragment function and its first such color's blend.
-            let first = extended.keys().copied().find(|&index| {
-                reads(index) && self.extended_written.contains(&index) && !self.extended.held(index)
-            });
+            let mut seen: Vec<String> = Vec::new();
+            let mut first: Option<u32> = None;
+            for (index, c) in (0u32..).zip(&self.layout.colors) {
+                let Some(c) = c.as_ref() else {
+                    continue;
+                };
+                let format = c.target.texture.pixel_format();
+                if !ExtendedRange::of(format)
+                    .is_some_and(|form| !form.padded() && !form.bfloat())
+                {
+                    continue;
+                }
+                if extended_shadow::reads_color(graphics, index)
+                    && self.extended_written.contains(&index)
+                    && !self.extended.held(index)
+                {
+                    if first.is_none() {
+                        first = Some(index);
+                    }
+                    seen.push(format!("color {index}, {format:?}"));
+                }
+                if extended_shadow::writes_color(graphics, index) {
+                    self.extended_written.insert(index);
+                }
+            }
             let draw = first.map(|index| state.descriptor().draw_at(index));
-            (seen, written, draw)
+            (seen, draw)
         };
-        self.extended_written.extend(written);
         if seen.is_empty() {
             return;
         }
@@ -6933,12 +6947,15 @@ impl RenderLowering {
             .zip(&self.layout.colors)
             .find_map(|(index, color)| {
                 let format = color.as_ref()?.target.texture.pixel_format();
+                if !ycbcr_renders(format) {
+                    return None;
+                }
                 let attachment = descriptor
                     .color_attachments()
                     .get(index as usize)
                     .copied()
                     .flatten()?;
-                (ycbcr_renders(format) && attachment.blending_enabled).then_some((index, format))
+                attachment.blending_enabled.then_some((index, format))
             });
         let Some((index, format)) = blended else {
             return;
@@ -7171,17 +7188,31 @@ impl RenderLowering {
                     match self.pipeline.as_ref().map(RenderPipelineState::kind) {
                         Some(RenderStateKind::Graphics(state)) => {
                             let colors = &state.base().graphics.color_attachments;
-                            let routing = self
-                                .shape_inputs()
-                                .routing(state)
-                                .map_err(|_| internal("a draw of a state its pass refuses"))?;
-                            let zeroed = !self
-                                .shape_inputs()
-                                .routed_colors(state, &routing)
-                                .zeroed
-                                .is_empty();
                             let writes = linear_attachment::writes(colors);
-                            let writes = linear_attachment::pass_writes(&writes, &routing, zeroed);
+                            let writes = match self.routed.as_ref() {
+                                Some(routed)
+                                    if routed.state.same(state)
+                                        && routed.pass == self.layout.pass_formats() =>
+                                {
+                                    let routing = routed.routing.as_ref().map_err(|_| {
+                                        internal("a draw of a state its pass refuses")
+                                    })?;
+                                    let zeroed = routed
+                                        .colors
+                                        .as_ref()
+                                        .is_some_and(|c| !c.zeroed.is_empty());
+                                    linear_attachment::pass_writes(&writes, routing, zeroed)
+                                }
+                                _ => {
+                                    let inputs = self.shape_inputs();
+                                    let routing = inputs.routing(state).map_err(|_| {
+                                        internal("a draw of a state its pass refuses")
+                                    })?;
+                                    let zeroed =
+                                        !inputs.routed_colors(state, &routing).zeroed.is_empty();
+                                    linear_attachment::pass_writes(&writes, &routing, zeroed)
+                                }
+                            };
                             self.coverage.add(&writes, rects)
                         }
                         _ => self.coverage.everywhere(),
@@ -7907,8 +7938,10 @@ impl RenderLowering {
         } else {
             storage.iter().map(|s| s.color_index).collect()
         };
-        fetched.sort_unstable();
-        fetched.dedup();
+        if fetched.len() > 1 {
+            fetched.sort_unstable();
+            fetched.dedup();
+        }
         if self.layout.fetch_inputs {
             self.inputs_read.extend(fetched.iter().copied());
         }

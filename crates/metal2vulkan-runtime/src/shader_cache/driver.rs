@@ -100,6 +100,7 @@ use metal2vulkan::cache::Hash256;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAGIC: [u8; 8] = *b"M2VPPLC\0";
@@ -320,9 +321,13 @@ pub(crate) struct Live {
     cache: vk::PipelineCache,
     /// The record's name in the store.
     name: String,
-    /// Whether the cache was made from the record's data: only then does a making whose driver
-    /// reports the pipeline found in it read no data back (the module docs).
+    /// Whether the cache was made from the record's data: only then does `creation_log` record it
+    /// as loaded from disk.
     loaded: bool,
+    /// Whether the cache's data has been loaded from disk or queued for write by an earlier
+    /// making: when true, a later making whose driver reports the pipeline found in this cache
+    /// skips reading the cache data back and hashing it.
+    saved: AtomicBool,
     /// The SHA-256 and the length of the data the cache was made from, or of what a making last
     /// wrote as the record; `None` until one of the two happened.
     kept: Mutex<Option<(Hash256, u64)>>,
@@ -433,6 +438,7 @@ fn make_live(store: &Store, identity: &Identity, raw: &ash::Device, name: String
             cache,
             name,
             loaded: true,
+            saved: AtomicBool::new(true),
             kept: Mutex::new(Some(kept)),
         }),
         None => {
@@ -444,6 +450,7 @@ fn make_live(store: &Store, identity: &Identity, raw: &ash::Device, name: String
                 cache,
                 name,
                 loaded: false,
+                saved: AtomicBool::new(false),
                 kept: Mutex::new(None),
             })
         }
@@ -491,7 +498,7 @@ pub(crate) fn make<T, E>(
     let (made, found) = create(held.cache);
     let exited = exiting();
     if made.is_ok() && !exited {
-        match (held.loaded, found) {
+        match (held.saved.load(Ordering::Acquire), found) {
             (true, Some(true)) => count(&store.counters.driver_data_found),
             _ => keep(store, &records.identity, raw, &held),
         }
@@ -545,6 +552,7 @@ fn keep(store: &Store, identity: &Identity, raw: &ash::Device, live: &Live) {
     match store.write_record_soon(&live.name, seal(identity, &data)) {
         Ok(_) => {
             *kept = Some((digest, length));
+            live.saved.store(true, Ordering::Release);
             count(&store.counters.driver_saves);
         }
         Err(_) => store.write_failed(),

@@ -139,10 +139,25 @@ use crate::render_target::{
     self, Feedback, FramebufferObject, PassShape, Position, RenderPassObject,
 };
 use crate::render_values::{LoadAction, StoreAction};
-use crate::work_counts::{ActionsRefused, NotInline, PassBegun};
+use crate::work_counts::{ActionsRefused, AttachmentsRefused, NotInline, PassBegun};
 use ash::vk;
 use metal2vulkan::metal::format::ExtendedRange;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Whether extended-range color attachments may record their first instance inline when no
+/// stand-in, planes, bound linear image, or extended-range shadow (`!extended.keeps_draws()`)
+/// applies. Enabled by default; set `HM_M2V_INLINE_XR=0` to revert to rejecting them.
+///
+/// Safety: `render.rs` only applies `ColorTarget::straight_clear` when
+/// `color.load == LoadAction::Clear && keeps_nan_sign(&color.target, called)`. An inline pass
+/// only begins in `decide_inline` at the first recording draw (`records == true`), so
+/// `called == true` is guaranteed at `end_encoding`, where `keeps_nan_sign` always returns
+/// `false` (`nan_clear.rs`). Thus `color.clear` (computed via `ClearRoute::ThroughHalf`) is
+/// never replaced.
+fn inline_xr_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HM_M2V_INLINE_XR").ok().as_deref() != Some("0"))
+}
 
 /// Whether a pass's first instance records inline (the module docs).
 pub(super) enum Inline {
@@ -262,12 +277,22 @@ pub(super) fn opens_inline(
         if texture.over_buffer() && !texture.image_over_buffer() {
             return Err(NotInline::BufferTextures);
         }
-        let own = color.stand_in.is_none()
-            && color.planes.is_none()
-            && color.straight_clear.is_none()
-            && ExtendedRange::of(texture.pixel_format()).is_none()
-            && linear_attachment::bound(device, target).is_ok_and(|bound| !bound);
-        if !own {
+        let inline_xr = inline_xr_enabled();
+        let refused = if color.stand_in.is_some() {
+            Some(AttachmentsRefused::StandIn)
+        } else if color.planes.is_some() {
+            Some(AttachmentsRefused::Planes)
+        } else if !inline_xr && color.straight_clear.is_some() {
+            Some(AttachmentsRefused::StraightClear)
+        } else if !inline_xr && ExtendedRange::of(texture.pixel_format()).is_some() {
+            Some(AttachmentsRefused::ExtendedRange)
+        } else if !linear_attachment::bound(device, target).is_ok_and(|bound| !bound) {
+            Some(AttachmentsRefused::LinearBound)
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            device.shared().counts.pass_not_inline_attachment_cause(why);
             return Err(NotInline::Attachments);
         }
     }

@@ -979,9 +979,36 @@ pub(crate) fn lower_to_utility() {
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
 }
 
-/// Nothing elsewhere: a Linux thread's nice value passes to the threads it starts, and the warm
-/// pass starts the pipeline pool's, which serve the program ([`lower_to_utility`] on macOS).
-#[cfg(not(target_os = "macos"))]
+/// Lower this thread to a utility priority on Linux/OHOS: a warm pass's thread (`warm/pass.rs`),
+/// whose translations nothing waits for. On Linux/NPTL, `PRIO_PROCESS` with the calling thread's
+/// TID changes only this thread's nice value (and only lowers priority, never raises a thread that
+/// is already at a higher nice value). On HarmonyOS NEXT, also hint `libqos.so` with
+/// `QOS_UTILITY` (1).
+///
+/// Note: on Linux, a thread's nice value is inherited by child threads it spawns via `clone()`,
+/// and an unprivileged child cannot lower its nice value back to 0.
+#[cfg(target_os = "linux")]
+pub(crate) fn lower_to_utility() {
+    // SAFETY: `gettid` takes no arguments and cannot fail on Linux.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    let who = if tid > 0 { tid as libc::id_t } else { 0 };
+    // Clear errno before `getpriority` since -1 is a valid nice value.
+    // SAFETY: reads and optionally lowers only the calling thread's nice value.
+    unsafe {
+        let err = libc::__errno_location();
+        *err = 0;
+        let current = libc::getpriority(libc::PRIO_PROCESS, who);
+        if *err != 0 || current < 10 {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, who, 10);
+        }
+    }
+    #[cfg(target_env = "ohos")]
+    set_ohos_thread_qos(1);
+}
+
+/// Nothing elsewhere: no quality of service class or Linux priority control here
+/// ([`lower_to_utility`] on macOS and Linux).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn lower_to_utility() {}
 
 /// Run this thread at the user-interactive quality of service, whatever its class: a thread of
@@ -1048,25 +1075,33 @@ fn run_at_user_interactive() {
     // On HarmonyOS NEXT (`aarch64-unknown-linux-ohos`), `sched_setattr` is blocked by SELinux;
     // elevate via the official `libqos.so` `OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE = 5)` API.
     #[cfg(target_env = "ohos")]
-    {
-        type SetQosFn = unsafe extern "C" fn(i32) -> i32;
-        static QOS_FN: std::sync::OnceLock<Option<SetQosFn>> = std::sync::OnceLock::new();
-        let func = *QOS_FN.get_or_init(|| unsafe {
-            let lib = libc::dlopen(b"libqos.so\0".as_ptr() as *const libc::c_char, libc::RTLD_NOW | libc::RTLD_LOCAL);
-            if lib.is_null() {
-                return None;
-            }
-            let sym = libc::dlsym(lib, b"OH_QoS_SetThreadQoS\0".as_ptr() as *const libc::c_char);
-            if sym.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<*mut libc::c_void, SetQosFn>(sym))
-            }
-        });
-        if let Some(set_qos) = func {
-            unsafe {
-                let _ = set_qos(5);
-            }
+    set_ohos_thread_qos(5);
+}
+
+/// Hint the calling thread's HarmonyOS QoS level via `libqos.so`'s `OH_QoS_SetThreadQoS`.
+/// Common levels: `QOS_UTILITY = 1`, `QOS_USER_INTERACTIVE = 5`.
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn set_ohos_thread_qos(level: i32) {
+    type SetQosFn = unsafe extern "C" fn(i32) -> i32;
+    static QOS_FN: std::sync::OnceLock<Option<SetQosFn>> = std::sync::OnceLock::new();
+    let func = *QOS_FN.get_or_init(|| unsafe {
+        let lib = libc::dlopen(
+            b"libqos.so\0".as_ptr() as *const libc::c_char,
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
+        if lib.is_null() {
+            return None;
+        }
+        let sym = libc::dlsym(lib, b"OH_QoS_SetThreadQoS\0".as_ptr() as *const libc::c_char);
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut libc::c_void, SetQosFn>(sym))
+        }
+    });
+    if let Some(set_qos) = func {
+        unsafe {
+            let _ = set_qos(level);
         }
     }
 }

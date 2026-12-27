@@ -35,10 +35,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 /// The most entries the queue holds at once, the one being written included.
-pub(crate) const QUEUED_WRITES: usize = 64;
+pub(crate) const QUEUED_WRITES: usize = 256;
 
-/// The most bytes the queue holds at once, the one being written included: 16 MiB.
-pub(crate) const QUEUED_BYTES: u64 = 16 << 20;
+/// The most bytes the queue holds at once, the one being written included: 64 MiB.
+pub(crate) const QUEUED_BYTES: u64 = 64 << 20;
 
 /// An entry to write: where it goes, and its bytes.
 pub(crate) struct Write {

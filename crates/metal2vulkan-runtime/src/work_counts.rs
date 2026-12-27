@@ -207,6 +207,7 @@ pub(crate) struct Counters {
     inline_memoryless_write_splits: AtomicU64,
     passes_not_inline: [AtomicU64; NotInline::COUNT],
     passes_not_inline_actions_by: [AtomicU64; ActionsRefused::COUNT],
+    passes_not_inline_attachments_by: [AtomicU64; AttachmentsRefused::COUNT],
     commits_handed_off: AtomicU64,
     images_started_on_the_host: AtomicU64,
     host_texel_copies: AtomicU64,
@@ -622,6 +623,28 @@ pub(crate) enum ActionsRefused {
 impl ActionsRefused {
     /// The kinds: the last's index and one.
     const COUNT: usize = ActionsRefused::Store as usize + 1;
+}
+
+/// The color attachment kind that kept a render pass's first instance from recording inline
+/// ([`NotInline::Attachments`]): the first ruled out, color by color in index order, and of one
+/// color in this order. Counted (`WorkCounts::passes_not_inline_attachments_stand_in` and kin).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AttachmentsRefused {
+    /// A stand-in image stands in for the attachment.
+    StandIn,
+    /// Sample planes hold the attachment.
+    Planes,
+    /// A straight clear for an extended-range format (`ColorTarget::straight_clear`).
+    StraightClear,
+    /// An extended-range, padded 10-bit or bfloat pixel format (`ExtendedRange::of`).
+    ExtendedRange,
+    /// A bound linear image (`linear_attachment::bound`).
+    LinearBound,
+}
+
+impl AttachmentsRefused {
+    /// The kinds: the last's index and one.
+    const COUNT: usize = AttachmentsRefused::LinearBound as usize + 1;
 }
 
 /// A command the runtime records that MoltenVK 1.4.1 encodes on Apple's GPUs through a pipeline it
@@ -1518,6 +1541,13 @@ impl Counters {
         if let NotInline::Actions(action) = why {
             self.passes_not_inline_actions_by[action as usize].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Record the [`AttachmentsRefused`] sub-cause for a pass rejected with
+    /// [`NotInline::Attachments`]. Does not increment `passes_not_inline[Attachments]`, which
+    /// the caller records via [`pass_not_inline`](Self::pass_not_inline).
+    pub(crate) fn pass_not_inline_attachment_cause(&self, why: AttachmentsRefused) {
+        self.passes_not_inline_attachments_by[why as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// A render pass whose first instance recorded inline ended with more than one instance.
@@ -3986,6 +4016,17 @@ pub struct WorkCounts {
     /// Of them, those with a color attachment of another kind: a stand-in, planes, a clear made
     /// apart, an extended-range format, or a bound linear image (`linear_attachment.rs`).
     pub passes_not_inline_attachments: u64,
+    /// Of those, the ones refused because a stand-in image stands in for the attachment.
+    pub passes_not_inline_attachments_stand_in: u64,
+    /// Of those, the ones refused because sample planes hold the attachment.
+    pub passes_not_inline_attachments_planes: u64,
+    /// Of those, the ones refused because the attachment carries a straight clear.
+    pub passes_not_inline_attachments_straight_clear: u64,
+    /// Of those, the ones refused because the attachment has an extended-range format.
+    pub passes_not_inline_attachments_extended_range: u64,
+    /// Of those, the ones refused because the attachment is a bound linear image (or its query
+    /// failed).
+    pub passes_not_inline_attachments_linear_bound: u64,
     /// Of them, those whose layout allowed it and whose first draw that records reads or writes a
     /// color attachment as storage: a fetch in the pixel interlock, which leaves it out of the
     /// instance's subpass.
@@ -5018,6 +5059,9 @@ impl Device {
         let actions = |action: ActionsRefused| {
             counters.passes_not_inline_actions_by[action as usize].load(Ordering::Relaxed)
         };
+        let attachments = |why: AttachmentsRefused| {
+            counters.passes_not_inline_attachments_by[why as usize].load(Ordering::Relaxed)
+        };
         let read_apart = |reason: ReadApart| {
             counters.host_imports_read_apart_by[reason as usize].load(Ordering::Relaxed)
         };
@@ -5383,6 +5427,17 @@ impl Device {
             passes_not_inline_actions_store: actions(ActionsRefused::Store),
             passes_not_inline_buffer_textures: not_inline(NotInline::BufferTextures),
             passes_not_inline_attachments: not_inline(NotInline::Attachments),
+            passes_not_inline_attachments_stand_in: attachments(AttachmentsRefused::StandIn),
+            passes_not_inline_attachments_planes: attachments(AttachmentsRefused::Planes),
+            passes_not_inline_attachments_straight_clear: attachments(
+                AttachmentsRefused::StraightClear,
+            ),
+            passes_not_inline_attachments_extended_range: attachments(
+                AttachmentsRefused::ExtendedRange,
+            ),
+            passes_not_inline_attachments_linear_bound: attachments(
+                AttachmentsRefused::LinearBound,
+            ),
             passes_not_inline_storage: not_inline(NotInline::Storage),
             passes_not_inline_stand_ins: not_inline(NotInline::StandIn),
             passes_not_inline_memoryless_writes: not_inline(NotInline::MemorylessWrites),
