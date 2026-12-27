@@ -121,6 +121,12 @@ fn level_index(level: vk::CommandBufferLevel) -> usize {
     usize::from(level == vk::CommandBufferLevel::SECONDARY)
 }
 
+/// Release a spare command pool's retained driver memory after this many
+/// reuses (modeled after iDroid #5020). Mobile drivers (Arm Mali / Maleoon)
+/// can retain per-image-view command pool allocations across resets, causing
+/// host VMA counts to grow unboundedly during long scrolling sessions.
+const POOL_RELEASE_REUSE_THRESHOLD: u32 = 64;
+
 /// A command pool and the command buffers made from it, by level: those a command buffer handed
 /// out since it took the pool come first.
 pub(super) struct CommandPool {
@@ -136,6 +142,8 @@ pub(super) struct CommandPool {
     /// did not complete, or left one it was handed unended (the module docs), so its taker
     /// resets it.
     pub(super) recording: bool,
+    /// Number of times this pool has been reused since its last RELEASE_RESOURCES reset.
+    reuses: u32,
 }
 
 impl CommandPool {
@@ -148,6 +156,7 @@ impl CommandPool {
             handed: [0, 0],
             begun: None,
             recording: false,
+            reuses: 0,
         }
     }
 
@@ -312,21 +321,31 @@ impl Spares {
         let Some(mut pool) = take_command_pool(&mut lock(&self.command_pools), family) else {
             return Ok(None);
         };
-        if pool.recording {
+        let release_resources = pool.reuses >= POOL_RELEASE_REUSE_THRESHOLD;
+        if pool.recording || release_resources {
+            let flags = if release_resources {
+                vk::CommandPoolResetFlags::RELEASE_RESOURCES
+            } else {
+                vk::CommandPoolResetFlags::empty()
+            };
             // SAFETY: the pool is the caller's alone now, and nothing of it is pending: the
             // command buffer that gave it back ended its work or was never submitted.
-            let reset = unsafe {
-                device
-                    .vk()
-                    .reset_command_pool(pool.raw, vk::CommandPoolResetFlags::empty())
-            };
+            let reset = unsafe { device.vk().reset_command_pool(pool.raw, flags) };
             if let Err(error) = reset {
                 // SAFETY: as above.
                 unsafe { release_in_section(device, pool.raw) };
                 return Err(vulkan(error));
             }
+            if release_resources {
+                if let Some(buffer) = pool.begun.take() {
+                    let at = level_index(vk::CommandBufferLevel::PRIMARY);
+                    pool.made[at].push(buffer);
+                }
+                pool.reuses = 0;
+            }
             device.counts.spare_command_pool_reset();
         }
+        pool.reuses = pool.reuses.saturating_add(1);
         pool.taken();
         device.counts.spare_command_pool_taken();
         Ok(Some(pool))

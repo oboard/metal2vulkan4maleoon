@@ -39,10 +39,13 @@ pub(crate) struct Making<K, V> {
     memo: Arc<Mutex<Lru<K, Entry<V>>>>,
 }
 
-/// An entry: the object made, or the turn of its making.
+/// An entry: the object made, the turn of its making, or a cached permanent
+/// creation failure (modeled after iDroid #3663 to avoid recompiling a
+/// permanently refused Vulkan pipeline on every draw).
 enum Entry<V> {
     Made(Arc<V>),
     Making(Arc<Turn<V>>),
+    Failed(Error),
 }
 
 impl<V> Clone for Entry<V> {
@@ -50,8 +53,22 @@ impl<V> Clone for Entry<V> {
         match self {
             Entry::Made(made) => Entry::Made(Arc::clone(made)),
             Entry::Making(turn) => Entry::Making(Arc::clone(turn)),
+            Entry::Failed(error) => Entry::Failed(error.clone()),
         }
     }
+}
+
+/// Returns true for deterministic pipeline-creation failures that will keep
+/// failing on identical inputs (excluding transient OOM / device-loss errors).
+fn is_permanent_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Unsupported(_)
+            | Error::Vulkan(_)
+            | Error::Invalid(_)
+            | Error::NotImplemented(_)
+            | Error::AppleOnly(_)
+    )
 }
 
 /// What a making's callers are told once it finished: the object, or why none was made.
@@ -216,9 +233,11 @@ impl<K: Clone + Eq + Hash, V> Making<K, V> {
         loop {
             match self.begin(key) {
                 Begun::Made(made) => return Ok(made),
-                // Look again once it failed: the key is gone, and this caller makes it.
+                // A permanently refused pipeline returns its cached error
+                // immediately; transient failures are removed and retried.
                 Begun::Pending(pending) => match pending.turn.wait() {
                     Ok(made) => return Ok(made),
+                    Err(error) if is_permanent_failure(&error) => return Err(error),
                     Err(_) => continue,
                 },
                 Begun::Yours(ticket) => return ticket.settle(make()),
@@ -246,6 +265,15 @@ impl<K: Clone + Eq + Hash, V> Making<K, V> {
         match found {
             Some((at, Entry::Made(made))) => (Begun::Made(made), Some(at)),
             Some((_, Entry::Making(turn))) => (Begun::Pending(Pending { turn }), None),
+            Some((_, Entry::Failed(error))) => {
+                let turn = Arc::new(Turn {
+                    state: Mutex::new(TurnState::Finished(Err(error))),
+                    done: Condvar::new(),
+                    place: Mutex::new(None),
+                    asked: Arc::new(Asked::new()),
+                });
+                (Begun::Pending(Pending { turn }), None)
+            }
             None => {
                 let turn = Arc::new(Turn::new());
                 memo.insert(key.clone(), Entry::Making(Arc::clone(&turn)), 1);
@@ -265,7 +293,7 @@ impl<K: Clone + Eq + Hash, V> Making<K, V> {
     pub(crate) fn made(&self, key: &K) -> Option<Arc<V>> {
         match lock(&self.memo).get(key)? {
             Entry::Made(made) => Some(Arc::clone(made)),
-            Entry::Making(_) => None,
+            Entry::Making(_) | Entry::Failed(_) => None,
         }
     }
 
@@ -275,7 +303,7 @@ impl<K: Clone + Eq + Hash, V> Making<K, V> {
     pub(crate) fn made_with_at(&self, key: &K) -> Option<(Arc<V>, At)> {
         match lock(&self.memo).get_with_at(key)? {
             (at, Entry::Made(made)) => Some((Arc::clone(made), at)),
-            (_, Entry::Making(_)) => None,
+            (_, Entry::Making(_) | Entry::Failed(_)) => None,
         }
     }
 
@@ -285,7 +313,7 @@ impl<K: Clone + Eq + Hash, V> Making<K, V> {
     pub(crate) fn made_at(&self, at: At) -> Option<Arc<V>> {
         match lock(&self.memo).get_at(at)? {
             Entry::Made(made) => Some(Arc::clone(made)),
-            Entry::Making(_) => None,
+            Entry::Making(_) | Entry::Failed(_) => None,
         }
     }
 }
@@ -396,6 +424,9 @@ impl<K: Clone + Eq + Hash, V> Ticket<K, V> {
             );
             match &outcome {
                 Ok(made) => memo.insert(self.key.clone(), Entry::Made(Arc::clone(made)), 1),
+                Err(error) if ours && is_permanent_failure(error) => {
+                    memo.insert(self.key.clone(), Entry::Failed(error.clone()), 1);
+                }
                 Err(_) if ours => memo.remove(&self.key),
                 Err(_) => {}
             }
@@ -411,5 +442,54 @@ impl<K: Clone + Eq + Hash, V> Drop for Ticket<K, V> {
                 "a pipeline's making ended without its object",
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{MemoryKind, VkResultCode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn permanent_failure_is_cached_without_reinvoking_make() {
+        let making: Making<u32, u32> = Making::counted(8);
+        let calls = AtomicUsize::new(0);
+        let err = Error::Vulkan(VkResultCode(-13));
+
+        let first = making.get_or_make(&1, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(err.clone())
+        });
+        assert_eq!(first, Err(err.clone()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = making.get_or_make(&1, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(42)
+        });
+        assert_eq!(second, Err(err));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn transient_oom_failure_is_not_cached() {
+        let making: Making<u32, u32> = Making::counted(8);
+        let calls = AtomicUsize::new(0);
+        let oom = Error::OutOfMemory(MemoryKind::Host);
+
+        let first = making.get_or_make(&2, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(oom.clone())
+        });
+        assert_eq!(first, Err(oom));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = making.get_or_make(&2, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(99)
+        });
+        assert_eq!(*second.unwrap(), 99);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
