@@ -2393,6 +2393,7 @@ impl RenderExecution {
                 .with_buffer(storage.tile_memory),
             residency: residency.clone(),
             writers: Writers::default(),
+            last_settled: std::cell::RefCell::new(Vec::new()),
             executions: Vec::new(),
             pending: Vec::new(),
             draw_calls: 0,

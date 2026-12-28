@@ -1553,6 +1553,11 @@ pub(crate) struct RenderLowering {
     bind_memo: binding::BindMemo,
     /// The shapes its draws derived, with what from (`render/draw_shape.rs`).
     shape_memo: ShapeMemo,
+    /// Per-encoder lock-free cache of recently settled `(pipeline_interface_addr, forms, shape) -> Settled`
+    /// so consecutive draws with unchanged `BindShape` skip `DrawingState`'s `settled` mutex.
+    last_settled: std::cell::RefCell<
+        Vec<(usize, BufferForms, Arc<metal2vulkan::bind::BindShape>, Settled)>,
+    >,
     /// What its draws retained of their own, each once ([`LastRetained`]).
     last_retained: LastRetained,
     /// The residency's generation as a command last noted the heaps of what it made resident
@@ -2041,6 +2046,7 @@ impl RenderLowering {
             quiet_bound_values: None,
             bind_memo,
             shape_memo: ShapeMemo::default(),
+            last_settled: std::cell::RefCell::new(Vec::with_capacity(8)),
             last_retained: LastRetained::default(),
             heaps_noted: None,
             inline: match inline {
@@ -9993,31 +9999,51 @@ impl RenderLowering {
             live.reshaped(reshape);
             let counts = &self.core.device().shared().counts;
             let shape = live.shape(counts, |state| pipeline.kept_shape(state));
-            // Through what the pipeline state settled lately (`GraphicsState::settle_shape`).
-            let settled = match pipeline.settle_shape(&shape, self.forms) {
-                // A variant that reads through snapshots the compile or bind layer refuses: the
-                // draw takes the split (`render/snapshot.rs`).
-                Err(Error::Unsupported(_) | Error::Bind(BindError::Unsupported(_)))
-                    if snapshot.is_some() =>
-                {
-                    let reason = "the variant that reads through snapshots is refused";
-                    snapshot::snapshot_fallback(self.core.device(), reason);
-                    *snapshot = None;
-                    continue;
-                }
-                // A variant whose shadows the storage form or the bind layer refuses (a mesh
-                // pipeline's, an amplified draw's): the draw binds none, and its caller gives
-                // them up (`give_up_extended_shadows`); a draw recorded again fails instead.
-                Err(refused @ (Error::Unsupported(_) | Error::Bind(BindError::Unsupported(_))))
-                    if !shadows.is_empty() =>
-                {
-                    if self.rerouting {
-                        return Err(refused);
+            // Through this encoder's lock-free cache first, else `GraphicsState::settle_shape`.
+            let iface_addr = std::ptr::from_ref(&pipeline.base().interface).addr();
+            let cached_settled = self
+                .last_settled
+                .borrow()
+                .iter()
+                .find(|(addr, forms, kept_shape, _)| {
+                    *addr == iface_addr && *forms == self.forms && Arc::ptr_eq(kept_shape, &shape)
+                })
+                .map(|(_, _, _, settled)| settled.clone());
+            let settled = match cached_settled {
+                Some(settled) => settled,
+                None => match pipeline.settle_shape(&shape, self.forms) {
+                    // A variant that reads through snapshots the compile or bind layer refuses: the
+                    // draw takes the split (`render/snapshot.rs`).
+                    Err(Error::Unsupported(_) | Error::Bind(BindError::Unsupported(_)))
+                        if snapshot.is_some() =>
+                    {
+                        let reason = "the variant that reads through snapshots is refused";
+                        snapshot::snapshot_fallback(self.core.device(), reason);
+                        *snapshot = None;
+                        continue;
                     }
-                    shadows = &NO_INDICES;
-                    continue;
-                }
-                settled => settled?,
+                    // A variant whose shadows the storage form or the bind layer refuses (a mesh
+                    // pipeline's, an amplified draw's): the draw binds none, and its caller gives
+                    // them up (`give_up_extended_shadows`); a draw recorded again fails instead.
+                    Err(refused @ (Error::Unsupported(_) | Error::Bind(BindError::Unsupported(_))))
+                        if !shadows.is_empty() =>
+                    {
+                        if self.rerouting {
+                            return Err(refused);
+                        }
+                        shadows = &NO_INDICES;
+                        continue;
+                    }
+                    settled => {
+                        let settled = settled?;
+                        let mut cache = self.last_settled.borrow_mut();
+                        if cache.len() >= 8 {
+                            cache.remove(0);
+                        }
+                        cache.push((iface_addr, self.forms, Arc::clone(&shape), settled.clone()));
+                        settled
+                    }
+                },
             };
             // A plan that does not read through every snapshot the draw asked for: the draw
             // takes the split, settled again without them.

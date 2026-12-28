@@ -616,14 +616,19 @@ impl EncoderCore {
                 self.device().shared().counts.set_zero_set_reused();
                 return Ok((Some(set), None));
             }
-            let found = (self.command_buffer().state().descriptors).find_key(key, layout, writes);
-            if let Some(set) = found {
-                self.device().shared().counts.set_zero_set_found();
-                self.last_set_zero.keep_key(key, layout, set, writes);
-                return Ok((Some(set), None));
-            }
         }
-        let set = objects.set_zero(&mut self.command_buffer().state().descriptors)?;
+        let set = {
+            let mut cb_state = self.command_buffer().state();
+            if let Some(layout) = layout {
+                if let Some(set) = cb_state.descriptors.find_key(key, layout, writes) {
+                    drop(cb_state);
+                    self.device().shared().counts.set_zero_set_found();
+                    self.last_set_zero.keep_key(key, layout, set, writes);
+                    return Ok((Some(set), None));
+                }
+            }
+            objects.set_zero(&mut cb_state.descriptors)?
+        };
         // SAFETY: the set was just allocated and no command uses it yet; every buffer, view and
         // sampler written is live (the command buffer retains them, and a refusal leaves the set
         // unused in its pool).
