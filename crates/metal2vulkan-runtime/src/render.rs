@@ -3044,13 +3044,17 @@ impl RenderLowering {
     /// The lowering of [`RenderCommandEncoder::set_scissor_rect`].
     pub(crate) fn set_scissor_rect(&mut self, rect: ScissorRect) -> Result<(), Error> {
         self.log(|_| RenderCall::ScissorRect(rect));
-        self.state.set_scissors("set_scissor_rect", &[rect])
+        self.state
+            .mutate_without_version()
+            .set_scissors("set_scissor_rect", &[rect])
     }
 
     /// The lowering of [`RenderCommandEncoder::set_scissor_rects`].
     pub(crate) fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<(), Error> {
         self.log(|_| RenderCall::ScissorRects(rects.into()));
-        self.state.set_scissors("set_scissor_rects", rects)
+        self.state
+            .mutate_without_version()
+            .set_scissors("set_scissor_rects", rects)
     }
 
     /// The lowering of [`RenderCommandEncoder::set_cull_mode`].
@@ -3087,13 +3091,17 @@ impl RenderLowering {
     /// The lowering of [`RenderCommandEncoder::set_stencil_reference_value`].
     pub(crate) fn set_stencil_reference_value(&mut self, value: u32) {
         self.log(|_| RenderCall::StencilReferenceValue(value));
-        self.state.set_stencil_references(value, value);
+        self.state
+            .mutate_without_version()
+            .set_stencil_references(value, value);
     }
 
     /// The lowering of [`RenderCommandEncoder::set_stencil_reference_values`].
     pub(crate) fn set_stencil_reference_values(&mut self, front: u32, back: u32) {
         self.log(|_| RenderCall::StencilReferenceValues(front, back));
-        self.state.set_stencil_references(front, back);
+        self.state
+            .mutate_without_version()
+            .set_stencil_references(front, back);
     }
 
     /// The lowering of [`RenderCommandEncoder::set_depth_bias`].
@@ -3124,7 +3132,9 @@ impl RenderLowering {
     /// The lowering of [`RenderCommandEncoder::set_blend_color`].
     pub(crate) fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
         self.log(|_| RenderCall::BlendColor([red, green, blue, alpha]));
-        self.state.set_blend_color([red, green, blue, alpha]);
+        self.state
+            .mutate_without_version()
+            .set_blend_color([red, green, blue, alpha]);
     }
 
     /// The lowering of [`RenderCommandEncoder::set_tessellation_factor_buffer`].
@@ -5717,6 +5727,15 @@ impl RenderLowering {
         let resident = live.read_from.resident(generation, moved);
         let counts = &self.core.device().shared().counts;
         for (at, (stage, table)) in tables.into_iter().enumerate() {
+            if matches!(stage, Stage::Object | Stage::Mesh)
+                && table.buffers.is_empty()
+                && table.bytes.is_empty()
+                && table.textures.is_empty()
+                && table.samplers.is_empty()
+                && !state.stages.contains_key(&stage)
+            {
+                continue;
+            }
             let kept = state.stages.entry(stage).or_default();
             // Its slots that tell the view base alignment apart are as the state holds them
             // (`AtBindViews::holds`): another table's offsets may have left some out since.
@@ -5741,11 +5760,18 @@ impl RenderLowering {
         live.read_from
             .read(stamps, (interface, || pipeline.held()), maps, moved);
         // The object function's threadgroup memory lengths, which its draws specialize.
-        let object = state.stages.entry(Stage::Object).or_default();
-        reshape.field_from(
-            &mut object.threadgroup_lengths,
-            &self.object_threadgroup_lengths,
-        );
+        if !self.object_threadgroup_lengths.is_empty()
+            || state
+                .stages
+                .get(&Stage::Object)
+                .is_some_and(|o| !o.threadgroup_lengths.is_empty())
+        {
+            let object = state.stages.entry(Stage::Object).or_default();
+            reshape.field_from(
+                &mut object.threadgroup_lengths,
+                &self.object_threadgroup_lengths,
+            );
+        }
         let kept = resident && self.residency.holds_slots_as(&state.used_resources);
         debug_assert!(
             !kept || state.used_resources == self.residency.used_resources(),
@@ -5768,11 +5794,13 @@ impl RenderLowering {
             }
             live.listed_at = argument_samplers.listed_at();
         }
-        let listed = function_tables
-            .iter()
-            .map(VisibleFunctionTable::listed)
-            .collect();
-        reshape.field(&mut state.function_tables, listed);
+        if !function_tables.is_empty() || !state.function_tables.is_empty() {
+            let listed = function_tables
+                .iter()
+                .map(VisibleFunctionTable::listed)
+                .collect();
+            reshape.field(&mut state.function_tables, listed);
+        }
         reshape.field(
             &mut state.render_target_array_length,
             self.render_target_array_length,
@@ -5825,6 +5853,9 @@ impl RenderLowering {
         &self,
         graphics: &GraphicsState,
     ) -> Result<Vec<StorageAttachmentUse>, Error> {
+        if graphics.storage_attachments.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut storage = graphics.storage_attachments.clone();
         storage.sort_by_key(|s| s.color_index);
         let profile = self.core.device().compile_device().profile();
@@ -7930,11 +7961,17 @@ impl RenderLowering {
             }
         };
         let mut fetched: Vec<u32> = if self.layout.fetch_inputs {
-            graphics
-                .input_attachments
-                .iter()
-                .map(|input| input.color_index)
-                .collect()
+            if graphics.input_attachments.is_empty() {
+                Vec::new()
+            } else {
+                graphics
+                    .input_attachments
+                    .iter()
+                    .map(|input| input.color_index)
+                    .collect()
+            }
+        } else if storage.is_empty() {
+            Vec::new()
         } else {
             storage.iter().map(|s| s.color_index).collect()
         };
@@ -8456,7 +8493,12 @@ impl RenderLowering {
             viewports,
             depth,
         } = match kept_state {
-            Some(kept) => {
+            Some(mut kept) => {
+                // Refresh dynamic fields mutated without bumping `self.state.version()`.
+                let selects = graphics.writes_viewport_index;
+                kept.state.scissors = self.state.vk_scissors(selects);
+                kept.state.stencil_reference = self.state.stencil_reference();
+                kept.state.blend_color = self.state.blend_color();
                 debug_assert!(
                     (self.shape_inputs())
                         .draw_state(graphics, &settings, failed)

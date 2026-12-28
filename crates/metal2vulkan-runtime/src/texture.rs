@@ -410,6 +410,8 @@ pub(super) struct TextureShared {
     /// The image a slot binding takes where the texture's image and usage both lack the usage
     /// the binding needs (`texture/usage_shadow.rs`), made at the first such binding.
     usage_shadow: Mutex<Option<Arc<usage_shadow::UsageShadow>>>,
+    /// Fast lock-free flag set once `usage_shadow` is populated.
+    has_usage_shadow: AtomicBool,
     /// The storage images a draw that reads the texture where its pass renders it takes the
     /// texture's texels into before it reads them (`texture/attached_reads.rs`), one a form, each
     /// made at the first such draw: on the texture a view was made from, never a view's own.
@@ -4079,6 +4081,7 @@ impl Texture {
             object_id: ObjectId::new(),
             held_by: HeldBy::default(),
             usage_shadow: Mutex::new(None),
+            has_usage_shadow: AtomicBool::new(false),
             snapshot: Mutex::new(Vec::new()),
             kept_backings: Mutex::new(Vec::new()),
             render_shadow: Mutex::new(None),

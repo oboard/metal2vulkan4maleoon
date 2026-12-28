@@ -33,6 +33,13 @@ impl<T> Versioned<T> {
         self.version
     }
 
+    /// Mutable access that does not bump the version: ONLY for dynamic fields
+    /// (scissors, stencil reference, blend color) that are refreshed directly
+    /// on cached draw states and never affect `DrawSettings` or `VkPipeline`.
+    pub(crate) fn mutate_without_version(&mut self) -> &mut T {
+        &mut self.value
+    }
+
     /// The value, given up.
     pub(crate) fn into_inner(self) -> T {
         self.value

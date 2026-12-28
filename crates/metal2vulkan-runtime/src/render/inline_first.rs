@@ -261,10 +261,11 @@ pub(super) fn opens_inline(
             // it renders over to a value the clear keeps; resolved nowhere; stored by `Store`, not
             // late. Else the first action ruled out.
             let loaded = match color.load {
-                LoadAction::Load => (area != layout.extent).then_some(ActionsRefused::UnequalReach),
+                LoadAction::Load | LoadAction::DontCare => {
+                    (area != layout.extent).then_some(ActionsRefused::UnequalReach)
+                }
                 LoadAction::Clear => (clear_reach::cleared(layout, target.extent, true) != area)
                     .then_some(ActionsRefused::UnequalReach),
-                LoadAction::DontCare => Some(ActionsRefused::DontCareLoad),
             };
             let refused = loaded
                 .or((!unresolved).then_some(ActionsRefused::Resolve))

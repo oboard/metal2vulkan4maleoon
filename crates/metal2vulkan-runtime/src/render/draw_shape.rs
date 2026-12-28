@@ -592,7 +592,7 @@ pub(super) struct ShapedState {
 
 /// The most entries a memo keeps: a pass's draws take a few drawing states and assemblies in turn
 /// (a layer's and its shadow's; strips and indexed lists), each its own entry.
-const ENTRIES: usize = 4;
+const ENTRIES: usize = 8;
 
 /// The pieces of the encoder's draws' shapes, each with what it was derived from (the module
 /// docs): an entry for each of the latest few settings' inputs, held in place, so a draw that

@@ -2175,10 +2175,17 @@ pub(super) fn shadow_uses<'a>(
 ) -> Vec<ShadowUse> {
     // A texture's own shadow, and the one a binding beyond its usage made
     // (`texture/usage_shadow.rs`).
-    let mut copies = Vec::new();
+    let mut copies: Vec<Arc<ShadowCopies>> = Vec::new();
     for texture in textures {
-        copies.extend(texture.shadow().cloned());
-        copies.extend(texture.usage_shadow_copies());
+        if let Some(shadow) = texture.shadow() {
+            copies.push(Arc::clone(shadow));
+        }
+        if let Some(usage) = texture.usage_shadow_copies() {
+            copies.push(usage);
+        }
+    }
+    if copies.is_empty() {
+        return Vec::new();
     }
     copies_used(copies.iter(), uses)
 }

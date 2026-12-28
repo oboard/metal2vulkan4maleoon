@@ -37,6 +37,9 @@ use super::Device;
 use ash::vk;
 use std::sync::{Arc, Mutex};
 
+/// Maximum descriptor sets allocated in one `vkAllocateDescriptorSets` batch per layout.
+const ALLOC_BATCH: usize = 16;
+
 /// The sets of a command buffer's first pool.
 pub(super) const FIRST: u32 = 16;
 
@@ -118,14 +121,37 @@ impl Room {
         self.counts.iter().map(|&(_, count)| u64::from(count)).sum()
     }
 
-    /// Take one set of `needs`, which fits.
-    fn take(&mut self, needs: &SetNeeds) {
-        self.sets -= 1;
+    /// How many sets of `needs` fit in this pool.
+    pub(super) fn capacity_for(&self, needs: &SetNeeds) -> u32 {
+        if self.flags != needs.flags || self.sets == 0 {
+            return 0;
+        }
+        let mut cap = self.sets;
         for &(ty, count) in &needs.counts {
-            if let Some((_, left)) = self.counts.iter_mut().find(|(left_ty, _)| *left_ty == ty) {
-                *left -= count;
+            if count == 0 {
+                continue;
+            }
+            match self.counts.iter().find(|&&(left_ty, _)| left_ty == ty) {
+                Some(&(_, left)) => cap = cap.min(left / count),
+                None => return 0,
             }
         }
+        cap
+    }
+
+    /// Take `n` sets of `needs`, which fit.
+    fn take_n(&mut self, n: u32, needs: &SetNeeds) {
+        self.sets -= n;
+        for &(ty, count) in &needs.counts {
+            if let Some((_, left)) = self.counts.iter_mut().find(|(left_ty, _)| *left_ty == ty) {
+                *left -= count * n;
+            }
+        }
+    }
+
+    /// Take one set of `needs`, which fits.
+    fn take(&mut self, needs: &SetNeeds) {
+        self.take_n(1, needs);
     }
 }
 
@@ -159,6 +185,11 @@ impl Book {
         self.rooms.push(room);
     }
 
+    /// `n` sets of `needs` were allocated from pool `at`, which [`Book::place`] gave.
+    pub(super) fn take_n(&mut self, at: usize, n: u32, needs: &SetNeeds) {
+        self.rooms[at].take_n(n, needs);
+    }
+
     /// One set of `needs` was allocated from pool `at`, which [`Book::place`] gave.
     pub(super) fn take(&mut self, at: usize, needs: &SetNeeds) {
         self.rooms[at].take(needs);
@@ -182,6 +213,9 @@ pub(crate) struct DescriptorArena {
     /// its own ([`shut`](Self::shut)): the cache's exactness rests on a hold the commit lets go
     /// of.
     shut: bool,
+    /// Pre-allocated unused sets from this arena's pools, grouped by layout, to amortize
+    /// `vkAllocateDescriptorSets` driver calls across draws in a command buffer.
+    free_sets: Vec<(vk::DescriptorSetLayout, Vec<vk::DescriptorSet>)>,
     /// The arena of a predicated loop's check, lent while it records a run again
     /// (`command_buffer/rerun.rs`): every set is allocated from it, and kept there, meanwhile,
     /// and its pools are reset once that run completed ([`reset`](Self::reset)).
@@ -199,6 +233,7 @@ impl DescriptorArena {
             fitted: true,
             sets: None,
             shut: false,
+            free_sets: Vec::new(),
             lent: None,
         }
     }
@@ -219,6 +254,13 @@ impl DescriptorArena {
     ) -> Result<vk::DescriptorSet, Error> {
         if let Some(lent) = &self.lent {
             return lock(lent).allocate(device, layout, needs);
+        }
+        if !self.fitted {
+            if let Some((_, bucket)) = self.free_sets.iter_mut().find(|(l, _)| *l == layout) {
+                if let Some(set) = bucket.pop() {
+                    return Ok(set);
+                }
+            }
         }
         let raw = device.shared().vk();
         let at = match self.book.place(needs) {
@@ -250,19 +292,30 @@ impl DescriptorArena {
                 self.pools.len() - 1
             }
         };
-        let layouts = [layout];
+        let batch = if self.fitted {
+            1
+        } else {
+            (self.book.rooms[at].capacity_for(needs) as usize).clamp(1, ALLOC_BATCH)
+        };
+        let layouts = [layout; ALLOC_BATCH];
         let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.pools[at].raw)
-            .set_layouts(&layouts);
-        // The set straight into a local: `ash`'s wrapper collects it into a `Vec`.
-        let mut set = vk::DescriptorSet::null();
-        // SAFETY: the pool has room for the set (counted); its sets go with it. `info` names one
-        // layout, so the driver writes one set.
-        unsafe { (raw.fp_v1_0().allocate_descriptor_sets)(raw.handle(), &info, &mut set) }
+            .set_layouts(&layouts[..batch]);
+        let mut out = [vk::DescriptorSet::null(); ALLOC_BATCH];
+        // SAFETY: the pool has room for `batch` sets (counted); its sets go with it. `info` names
+        // `batch` layouts, so the driver writes `batch` sets into `out[..batch]`.
+        unsafe { (raw.fp_v1_0().allocate_descriptor_sets)(raw.handle(), &info, out.as_mut_ptr()) }
             .result()
             .map_err(vulkan)?;
-        self.book.take(at, needs);
-        Ok(set)
+        self.book.take_n(at, batch as u32, needs);
+        if batch > 1 {
+            if let Some((_, bucket)) = self.free_sets.iter_mut().find(|(l, _)| *l == layout) {
+                bucket.extend_from_slice(&out[1..batch]);
+            } else {
+                self.free_sets.push((layout, out[1..batch].to_vec()));
+            }
+        }
+        Ok(out[0])
     }
 
     /// The set 0 of `layout` holding `writes` that one of the command buffer's recorded commands
@@ -330,6 +383,7 @@ impl DescriptorArena {
     /// then released.
     pub(crate) fn reset(&mut self) -> Result<(), Error> {
         self.sets = None;
+        self.free_sets.clear();
         let Some(device) = &self.device else {
             return Ok(());
         };
@@ -354,6 +408,7 @@ impl DescriptorArena {
     pub(crate) fn take(&mut self) -> DescriptorArena {
         self.book.rooms.clear();
         self.sets = None;
+        self.free_sets.clear();
         DescriptorArena {
             book: Book::default(),
             pools: std::mem::take(&mut self.pools),
@@ -361,6 +416,7 @@ impl DescriptorArena {
             fitted: self.fitted,
             sets: None,
             shut: self.shut,
+            free_sets: Vec::new(),
             lent: None,
         }
     }
@@ -370,6 +426,7 @@ impl DescriptorArena {
     pub(crate) fn give_back(&mut self) {
         self.book.rooms.clear();
         self.sets = None;
+        self.free_sets.clear();
         let Some(device) = &self.device else {
             return;
         };

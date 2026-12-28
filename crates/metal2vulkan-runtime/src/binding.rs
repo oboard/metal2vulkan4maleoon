@@ -1048,35 +1048,56 @@ pub(super) unsafe fn write_sets(
         return Err(internal("a descriptor write to a set the layout lacks"));
     }
     for writes in writes.chunks(WRITES_AT_ONCE) {
-        let mut buffer_infos = [[vk::DescriptorBufferInfo::default()]; WRITES_AT_ONCE];
-        let mut image_infos = [[vk::DescriptorImageInfo::default()]; WRITES_AT_ONCE];
-        let mut texel_views = [[vk::BufferView::null()]; WRITES_AT_ONCE];
+        let len = writes.len();
+        let mut buffer_infos =
+            [std::mem::MaybeUninit::<vk::DescriptorBufferInfo>::uninit(); WRITES_AT_ONCE];
+        let mut image_infos =
+            [std::mem::MaybeUninit::<vk::DescriptorImageInfo>::uninit(); WRITES_AT_ONCE];
+        let mut texel_views =
+            [std::mem::MaybeUninit::<vk::BufferView>::uninit(); WRITES_AT_ONCE];
         for (i, write) in writes.iter().enumerate() {
             match write.info {
-                Info::Buffer(info) => buffer_infos[i] = [info],
-                Info::Image(info) => image_infos[i] = [info],
-                Info::Texel(view) => texel_views[i] = [view],
+                Info::Buffer(info) => {
+                    buffer_infos[i].write(info);
+                }
+                Info::Image(info) => {
+                    image_infos[i].write(info);
+                }
+                Info::Texel(view) => {
+                    texel_views[i].write(view);
+                }
             }
         }
-        let mut raw = [vk::WriteDescriptorSet::default(); WRITES_AT_ONCE];
+        let mut raw =
+            [std::mem::MaybeUninit::<vk::WriteDescriptorSet<'_>>::uninit(); WRITES_AT_ONCE];
         for (i, write) in writes.iter().enumerate() {
             let set = vk::WriteDescriptorSet::default()
                 .dst_set(sets[write.set as usize])
                 .dst_binding(write.binding)
                 .dst_array_element(write.element)
                 .descriptor_type(write.ty);
-            raw[i] = match write.info {
-                Info::Buffer(_) => set.buffer_info(&buffer_infos[i]),
-                Info::Image(_) => set.image_info(&image_infos[i]),
-                Info::Texel(_) => set.texel_buffer_view(&texel_views[i]),
+            // SAFETY: slot `i` of the matching info array was initialized in the loop above.
+            let filled = unsafe {
+                match write.info {
+                    Info::Buffer(_) => {
+                        set.buffer_info(std::slice::from_ref(buffer_infos[i].assume_init_ref()))
+                    }
+                    Info::Image(_) => {
+                        set.image_info(std::slice::from_ref(image_infos[i].assume_init_ref()))
+                    }
+                    Info::Texel(_) => {
+                        set.texel_buffer_view(std::slice::from_ref(texel_views[i].assume_init_ref()))
+                    }
+                }
             };
+            raw[i].write(filled);
         }
-        // SAFETY: the caller's contract; every array `raw` points at is live for the call.
+        // SAFETY: `raw[..len]` and every info slot it points at were initialized above and stay
+        // live across `update_descriptor_sets`.
         unsafe {
-            device
-                .shared()
-                .vk()
-                .update_descriptor_sets(&raw[..writes.len()], &[])
+            let slice =
+                std::slice::from_raw_parts(raw.as_ptr() as *const vk::WriteDescriptorSet<'_>, len);
+            device.shared().vk().update_descriptor_sets(slice, &[])
         };
     }
     Ok(())
@@ -1112,6 +1133,7 @@ struct LastSetZeroSlot {
 #[derive(Default)]
 pub(super) struct LastSetZero {
     slots: [LastSetZeroSlot; LAST_SET_ZERO_SLOTS],
+    filled: usize,
     next: usize,
 }
 
@@ -1122,9 +1144,8 @@ impl LastSetZero {
         layout: vk::DescriptorSetLayout,
         writes: &[Write],
     ) -> Option<vk::DescriptorSet> {
-        for slot in &self.slots {
-            if slot.set != vk::DescriptorSet::null()
-                && slot.key == key
+        for slot in &self.slots[..self.filled] {
+            if slot.key == key
                 && slot.layout == layout
                 && slot.writes.len() == writes.len()
                 && (slot.writes.iter().zip(writes))
@@ -1146,6 +1167,9 @@ impl LastSetZero {
     ) {
         let slot = &mut self.slots[self.next];
         self.next = (self.next + 1) % LAST_SET_ZERO_SLOTS;
+        if self.filled < LAST_SET_ZERO_SLOTS {
+            self.filled += 1;
+        }
         slot.key = key;
         slot.layout = layout;
         slot.set = set;

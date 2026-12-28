@@ -192,6 +192,9 @@ impl Texture {
 
     /// The copies of the texture's shadow, where a binding made it.
     pub(crate) fn usage_shadow_copies(&self) -> Option<Arc<ShadowCopies>> {
+        if !self.0.has_usage_shadow.load(Ordering::Acquire) {
+            return None;
+        }
         lock(&self.0.usage_shadow)
             .as_ref()
             .map(|shadow| Arc::clone(&shadow.copies))
@@ -218,6 +221,7 @@ impl Texture {
         };
         let shadow = Arc::new(shadow);
         *held = Some(Arc::clone(&shadow));
+        self.0.has_usage_shadow.store(true, Ordering::Release);
         Ok(shadow)
     }
 
