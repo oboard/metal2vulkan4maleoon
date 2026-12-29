@@ -122,6 +122,16 @@ pub struct AirAbi {
     pub structs: Vec<StructInfo>,
     /// `!llvm.ident`, for diagnostics.
     pub producer: Option<DiagName>,
+    /// `!air.global_bindings`: MSL 3.2 program-scope resource bindings (`[[texture(n)]]`, etc.).
+    pub(crate) global_bindings: Vec<GlobalBinding>,
+}
+
+/// One MSL 3.2 `!air.global_bindings` entry: a program-scope global variable bound to a resource
+/// slot (`!{!"air.global_binding", ptr @global, !{i32 -1, !"air.texture", ...}}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GlobalBinding {
+    pub(crate) global: GlobalId,
+    pub(crate) binding: ParamBinding,
 }
 
 impl AirAbi {

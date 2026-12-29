@@ -121,8 +121,7 @@ fn level_index(level: vk::CommandBufferLevel) -> usize {
     usize::from(level == vk::CommandBufferLevel::SECONDARY)
 }
 
-/// Release a spare command pool's retained driver memory after this many
-/// reuses (modeled after iDroid #5020). Mobile drivers (Arm Mali / Maleoon)
+/// Mobile drivers (Arm Mali / Maleoon)
 /// can retain per-image-view command pool allocations across resets, causing
 /// host VMA counts to grow unboundedly during long scrolling sessions.
 const POOL_RELEASE_REUSE_THRESHOLD: u32 = 64;

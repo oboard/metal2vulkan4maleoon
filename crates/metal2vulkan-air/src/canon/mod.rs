@@ -77,6 +77,7 @@ mod erase;
 mod fc;
 mod fold;
 pub mod function_table;
+mod global_binding;
 mod global_builtin;
 mod inline;
 mod interface;
@@ -646,6 +647,10 @@ pub fn specialize_dynamic(
     // Global built-in variables: each read becomes a read of a built-in parameter added to the
     // entry, but one Metal refuses in the entry's stage.
     let (body, global_builtins) = global_builtin::expand(body, &mut parts, func, &ep.stage, m)?;
+    // MSL 3.2 program-scope resource bindings (`!air.global_bindings`): promote each referenced
+    // global load to an appended entry parameter with its decoded resource binding.
+    let (body, global_bindings) =
+        global_binding::expand(body, &mut parts, func, &abi.global_bindings, m)?;
     // The entry's body it replaces (decoded, or devirtualized before inlining) is freed.
     if let Some(replaced) = parts
         .funcs
@@ -670,6 +675,8 @@ pub fn specialize_dynamic(
     }
     // The built-in parameters the global built-ins' reads became.
     ep.params.extend(global_builtins);
+    // The resource parameters MSL 3.2 `!air.global_bindings` loads became.
+    ep.params.extend(global_bindings);
     // A table whose every use devirtualization rewrote is read as a buffer of words.
     let mut function_tables = BTreeSet::new();
     for p in &mut ep.params {

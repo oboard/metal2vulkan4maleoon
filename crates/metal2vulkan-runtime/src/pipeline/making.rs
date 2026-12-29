@@ -39,9 +39,6 @@ pub(crate) struct Making<K, V> {
     memo: Arc<Mutex<Lru<K, Entry<V>>>>,
 }
 
-/// An entry: the object made, the turn of its making, or a cached permanent
-/// creation failure (modeled after iDroid #3663 to avoid recompiling a
-/// permanently refused Vulkan pipeline on every draw).
 enum Entry<V> {
     Made(Arc<V>),
     Making(Arc<Turn<V>>),

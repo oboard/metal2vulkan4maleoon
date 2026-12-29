@@ -2244,6 +2244,7 @@ fn pointee_size_and_layout_checks() {
         linkage_signature: None,
         structs: vec![StructInfo { members }],
         producer: None,
+        global_bindings: Vec::new(),
     };
     let param = |size, align, buffer_size, layout| ParamBinding {
         param: 0,

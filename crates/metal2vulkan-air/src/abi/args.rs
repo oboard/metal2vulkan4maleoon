@@ -5,19 +5,19 @@
 //! set of attributes and requires some of them.
 
 use super::keys::{Key, BUFFER_ACCESS, TEXTURE_ACCESS};
-use super::md::{kept_bytes, Ops, Site, Tok};
+use super::md::{diag, kept_bytes, Ops, Site, Tok};
 use super::structs::Structs;
 use super::{
     AbiInt, AccelerationStructureKind, Access, ArgTypeInfo, BufferArg, Builtin, ControlPointField,
-    DepthQualifier, ImageblockArg, ImageblockKind, IndirectArg, Interpolation, MeshField,
-    MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg, OutputBinding, OutputRole, ParamBinding,
-    ParamRole, PatchInput, Predicate, Sampling, Slot, Stage, StructRef, TextureArg, UserKey,
-    Varying,
+    DepthQualifier, GlobalBinding, ImageblockArg, ImageblockKind, IndirectArg, Interpolation,
+    MeshField, MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg, OutputBinding, OutputRole,
+    ParamBinding, ParamRole, PatchInput, Predicate, Sampling, Slot, Stage, StructRef, TextureArg,
+    UserKey, Varying,
 };
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
 use crate::error::Error;
-use crate::error::{AbiError, DiagName};
+use crate::error::{AbiError, DiagName, Feature, InputError, InputErrorKind, Location};
 use crate::ir::{AddrSpace, FuncId, MdId, Module, Type, TypeId, TypeLayouts};
 
 /// The decoder state shared by every node: the module, the meter, the layout arena, and the two
@@ -331,6 +331,83 @@ impl<'m> Cx<'m, '_> {
             predicate: node.predicate,
             ty: node.attrs.ty(),
             name: node.attrs.name.clone(),
+        })
+    }
+
+    /// Decode one MSL 3.2 `!air.global_bindings` entry:
+    /// `!{!"air.global_binding", ptr @global, !{i32 -1, !"air.texture" | ..., ...}}`.
+    pub(super) fn global_binding(
+        &mut self,
+        id: MdId,
+        site: &Site,
+    ) -> Result<GlobalBinding, Error> {
+        let key = Some("air.global_binding");
+        let mut ops = Ops::node(self.m, id, site.clone())?;
+        if ops.string(key)? != b"air.global_binding" {
+            return Err(site.err(AbiError::UnknownKey, key));
+        }
+        if ops.is_done() {
+            return Err(Error::from(InputError::new(
+                InputErrorKind::Unsupported(Feature::ProgramScopeBinding),
+                Location::metadata(Some(diag(b"air.global_bindings")), None, None),
+            )));
+        }
+        let global = ops.global(key)?;
+        let binding_md = ops.child(key)?;
+        ops.finish()?;
+        let entry = diag(b"air.global_bindings");
+        let mut b_ops = Ops::node(
+            self.m,
+            binding_md,
+            Site {
+                entry: Some(entry.clone()),
+                arg: None,
+            },
+        )?;
+        // First operand is sentinel `i32 -1` (not a function parameter index).
+        let _sentinel = b_ops.next(None)?;
+        let mut role_key_tok = super::args::key(&mut b_ops)?;
+        let mut predicate = None;
+        if role_key_tok == Key::FunctionConstant {
+            predicate = Some(self.predicate(&mut b_ops)?);
+            role_key_tok = super::args::key(&mut b_ops)?;
+        }
+        let mut node = Node {
+            index: Some(0),
+            predicate,
+            role: role_key_tok,
+            attrs: Attrs::default(),
+            site: b_ops.site.clone(),
+            word: None,
+            target: None,
+            nodes: Vec::new(),
+        };
+        self.attrs(&mut b_ops, &mut node.attrs, false)?;
+        let layouts = node.layouts(|lid, lsite| Structs::get(self, lid, lsite, None))?;
+        let pointer = self
+            .m
+            .global(global)
+            .and_then(|g| match self.m.types().get(g.value_ty) {
+                Some(Type::Ptr { space }) => Some(*space),
+                _ => None,
+            });
+        let role = self.role(
+            &node,
+            layouts,
+            Context::Input,
+            pointer,
+            MemberSpace::Unstated,
+        )?;
+        Ok(GlobalBinding {
+            global,
+            binding: ParamBinding {
+                param: 0,
+                role,
+                unused: node.attrs.unused,
+                predicate: node.predicate,
+                ty: node.attrs.ty(),
+                name: node.attrs.name.clone(),
+            },
         })
     }
 

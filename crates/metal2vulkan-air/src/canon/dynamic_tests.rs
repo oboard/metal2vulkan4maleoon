@@ -37,6 +37,7 @@ fn abi() -> AirAbi {
         linkage_signature: None,
         structs: Vec::new(),
         producer: None,
+        global_bindings: Vec::new(),
     }
 }
 

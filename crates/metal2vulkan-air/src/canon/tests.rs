@@ -44,6 +44,7 @@ fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
         linkage_signature: None,
         structs: Vec::new(),
         producer: None,
+        global_bindings: Vec::new(),
     }
 }
 
